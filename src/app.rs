@@ -70,6 +70,8 @@ pub enum Row {
     Folder(usize),
     /// A session (an index in `App::sessions`).
     Session(usize),
+    /// The blank row between two folders.
+    Gap,
 }
 
 /// The sessions of one working directory.
@@ -131,7 +133,8 @@ pub struct App {
     pub sessions: Vec<Session>,
     index: HashMap<String, usize>,
     pub groups: Vec<Group>,
-    /// The rows shown: each folder's heading, then its sessions that pass the filters.
+    /// The rows shown: each folder's heading, then its sessions that pass the filters,
+    /// with a blank row between folders.
     pub rows: Vec<Row>,
     /// The selected row, always a session's.
     pub selected: usize,
@@ -349,6 +352,9 @@ impl App {
             if shown.is_empty() {
                 continue;
             }
+            if !rows.is_empty() {
+                rows.push(Row::Gap);
+            }
             rows.push(Row::Folder(g));
             rows.extend(shown.into_iter().map(Row::Session));
         }
@@ -369,6 +375,7 @@ impl App {
         match row {
             Row::Folder(g) => format!("/{}", self.groups[g].folder),
             Row::Session(i) => self.sessions[i].id.clone(),
+            Row::Gap => String::new(),
         }
     }
 
@@ -460,7 +467,7 @@ impl App {
     pub fn selected_session(&self) -> Option<&Session> {
         match self.selected_row()? {
             Row::Session(i) => Some(&self.sessions[i]),
-            Row::Folder(_) => None,
+            Row::Folder(_) | Row::Gap => None,
         }
     }
 
@@ -1451,6 +1458,7 @@ pub mod tests {
                     format!("[{}]", dir.rsplit('/').next().unwrap())
                 }
                 Row::Session(i) => app.sessions[i].title().unwrap_or("?").to_string(),
+                Row::Gap => String::new(),
             })
             .collect()
     }
@@ -1460,26 +1468,28 @@ pub mod tests {
         let (_fake, mut app) = fake("app-list");
         assert_eq!(
             rows(&app),
-            ["[proj]", "Parser", "old work", "[b]", "write docs"]
+            ["[proj]", "Parser", "old work", "", "[b]", "write docs"]
         );
         // It starts on the newest session, and moving passes over the folders' headings
+        // and the blank rows between them
         let titles = |app: &App| app.selected_session().unwrap().title().unwrap().to_string();
         assert_eq!(app.selected, 1);
         press(&mut app, KeyCode::Char('k'));
         assert_eq!(titles(&app), "Parser");
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('j'));
-        assert_eq!((app.selected, titles(&app)), (4, "write docs".into()));
+        assert_eq!((app.selected, titles(&app)), (5, "write docs".into()));
         press(&mut app, KeyCode::Char('k'));
         assert_eq!(titles(&app), "old work");
         press(&mut app, KeyCode::Char('G'));
         assert_eq!(titles(&app), "write docs");
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(app.selected, 1);
-        // enter on a session resumes it, without claude only saying so
+        // enter on a session resumes it; without claude it only says so
         app.claude = None;
         press(&mut app, KeyCode::Enter);
-        assert_eq!(rows(&app).len(), 5);
+        assert_eq!(app.status, "claude isn't on the PATH");
+        assert_eq!(rows(&app).len(), 6);
         // The preview reads the selected session's conversation
         assert_eq!(app.selected, 1);
         settle(&mut app);
@@ -1503,7 +1513,7 @@ pub mod tests {
         press(&mut app, KeyCode::Char('&'));
         type_text(&mut app, "!work");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(rows(&app), ["[proj]", "Parser", "[b]", "write docs"]);
+        assert_eq!(rows(&app), ["[proj]", "Parser", "", "[b]", "write docs"]);
         press(&mut app, KeyCode::Char('&'));
         type_text(&mut app, "proj");
         press(&mut app, KeyCode::Enter);
@@ -1536,7 +1546,7 @@ pub mod tests {
             app.status
         );
         settle(&mut app);
-        assert_eq!(rows(&app), ["[proj]", "Parser", "[b]", "write docs"]);
+        assert_eq!(rows(&app), ["[proj]", "Parser", "", "[b]", "write docs"]);
         assert!(
             !fake
                 .paths
@@ -1548,13 +1558,13 @@ pub mod tests {
         );
 
         // t gives the selected session a title
-        app.select(3);
+        app.select(4);
         press(&mut app, KeyCode::Char('t'));
         assert!(matches!(app.mode, Mode::Title));
         type_text(&mut app, "Docs");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.status, "Renamed to Docs");
-        assert_eq!(rows(&app)[3], "Docs");
+        assert_eq!(rows(&app)[4], "Docs");
     }
 
     #[test]

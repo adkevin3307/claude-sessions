@@ -150,6 +150,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
             let line = match app.rows[r] {
                 Row::Folder(g) => folder_line(app, g, width),
                 Row::Session(i) => session_line(app, i, width, now),
+                Row::Gap => Line::default(),
             };
             if r == app.selected {
                 line.style(Style::new().bg(if focused { SELECTED } else { SELECTED_AWAY }))
@@ -168,29 +169,30 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     });
 }
 
-/// A folder's heading, which only labels the sessions below it: its path (gray once
-/// gone) and how many sessions it shows.
+/// A folder's heading, which only labels the sessions below it: its path, gray, with
+/// the folder's own name in blue (gray too once the folder is gone).
 fn folder_line(app: &App, g: usize, width: usize) -> Line<'static> {
     let group = &app.groups[g];
-    let shown = group.sessions.iter().filter(|&&i| app.passes(i)).count();
-    let right = format!(" {} ", plural(shown, "session"));
-    let (dir, gone) = match &group.dir {
-        Some(dir) if !Path::new(dir).exists() => (format!("{} (gone)", home_path(dir)), true),
-        Some(dir) => (home_path(dir), false),
+    let (path, gone) = match &group.dir {
+        Some(dir) => (home_path(dir), !Path::new(dir).exists()),
         None => (group.folder.clone(), false),
     };
-    let room = width.saturating_sub(right.width());
-    let dir = fit(&dir, room);
-    let pad = room.saturating_sub(text_width(&dir));
+    let note = if gone { " (gone)" } else { "" };
+    let path = fit(&path, width.saturating_sub(2 + note.len()));
+    let (parent, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
     Line::from(vec![
-        Span::styled(dir, Style::new().fg(if gone { GRAYED } else { BLUE })),
-        Span::raw(" ".repeat(pad)),
-        Span::styled(right, Style::new().fg(DIM)),
+        Span::raw(" "),
+        Span::styled(parent.to_string(), Style::new().fg(GRAYED)),
+        Span::styled(
+            name.to_string(),
+            Style::new().fg(if gone { GRAYED } else { BLUE }),
+        ),
+        Span::styled(note, Style::new().fg(DIM)),
     ])
 }
 
-/// A session: whether it runs (● busy yellow, idle green), its title and, if it has one
-/// besides, its first prompt in gray, then when it last changed and its size.
+/// A session: a dot while it runs (yellow busy, green idle), its title, and how long ago
+/// it last changed. The preview has the rest.
 fn session_line(app: &App, i: usize, width: usize, now: i64) -> Line<'static> {
     let s = &app.sessions[i];
     let mark = match app.live.get(&s.id) {
@@ -200,49 +202,21 @@ fn session_line(app: &App, i: usize, width: usize, now: i64) -> Line<'static> {
         Some(_) => Span::styled("●", Style::new().fg(GREEN)),
         None => Span::raw(" "),
     };
-    let meta = if width >= 50 {
-        format!(
-            " {:>8}  {:>9} ",
-            relative(now - s.modified),
-            size_text(s.size)
-        )
-    } else {
-        format!(" {:>8} ", relative(now - s.modified))
+    let age = format!(" {:>4} ", ago(now - s.modified));
+    let room = width.saturating_sub(5 + age.width());
+    let (title, style) = match s.title() {
+        Some(title) => (title, Style::new()),
+        None if s.info.is_none() => ("…", Style::new().fg(DIM)),
+        None => ("(no prompt)", Style::new().fg(GRAYED)),
     };
-    let room = width.saturating_sub(4 + meta.width());
+    let title = fit(title, room);
+    let pad = room.saturating_sub(text_width(&title));
     let is_match = !app.search_hidden && app.matches.contains(&i);
     let search = app.search.as_ref().filter(|_| is_match);
-    let mut spans = vec![Span::raw("  "), mark, Span::raw(" ")];
-    let mut used = 0;
-    match &s.info {
-        None => {
-            let text = fit("…", room);
-            used = text_width(&text);
-            spans.push(Span::styled(text, Style::new().fg(DIM)));
-        }
-        Some(info) => {
-            let title = fit(s.title().unwrap_or("(no prompt)"), room);
-            used += text_width(&title);
-            let style = if s.title().is_some() {
-                Style::new()
-            } else {
-                Style::new().fg(GRAYED)
-            };
-            spans.extend(highlight(&title, search, style));
-            let named = info.custom_title.as_ref().or(info.ai_title.as_ref());
-            if let (Some(name), Some(prompt)) = (named, &info.prompt)
-                && name != prompt
-                && used + 6 < room
-            {
-                let prompt = fit(prompt, room - used - 3);
-                used += 3 + text_width(&prompt);
-                spans.push(Span::styled(" · ", Style::new().fg(DIM)));
-                spans.extend(highlight(&prompt, search, Style::new().fg(GRAYED)));
-            }
-        }
-    }
-    spans.push(Span::raw(" ".repeat(room.saturating_sub(used))));
-    spans.push(Span::styled(meta, Style::new().fg(DIM)));
+    let mut spans = vec![Span::raw("   "), mark, Span::raw(" ")];
+    spans.extend(highlight(&title, search, style));
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.push(Span::styled(age, Style::new().fg(DIM)));
     Line::from(spans)
 }
 
@@ -1292,6 +1266,19 @@ fn clear_popup(f: &mut Frame, area: Rect) {
     }
 }
 
+/// How long ago, in a few characters: `now`, `5m`, `3h`, `2d`, `4mo`, `1y`.
+fn ago(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        86400..2_592_000 => format!("{}d", s / 86400),
+        2_592_000..31_536_000 => format!("{}mo", s / 2_592_000),
+        _ => format!("{}y", s / 31_536_000),
+    }
+}
+
 fn relative(secs: i64) -> String {
     let s = secs.max(0);
     match s {
@@ -1352,14 +1339,26 @@ mod tests {
         let all = rows.join("\n");
         assert!(rows[0].starts_with(" claude-sessions "), "{all}");
         assert!(rows[0].contains("3 sessions in 2 folders"), "{all}");
-        // Folders' headings label their sessions: the path, then how many there are
+        // A folder's heading is its path; a session's row its title and age, without
+        // the first prompt or the size (the preview has them)
         let list: Vec<String> = rows.iter().map(|r| r.chars().take(60).collect()).collect();
-        let heading = list
-            .iter()
-            .find(|r| r.trim_end().ends_with("2 sessions │"))
-            .unwrap();
-        assert!(heading.starts_with("│/tmp/"), "{heading}");
-        assert!(all.contains("Parser · fix the parser"), "{all}");
+        let at = |text: &str| list.iter().position(|r| r.contains(text)).unwrap();
+        assert!(list[at("Parser")].trim_end().ends_with("56y │"), "{list:?}");
+        assert!(
+            !list
+                .iter()
+                .any(|r| r.contains("fix the parser") || r.contains("bytes"))
+        );
+        assert!(
+            list[at("Parser") - 1].starts_with("│ /tmp/claude-sessions-test-"),
+            "{list:?}"
+        );
+        // A blank row between folders
+        assert_eq!(
+            list[at("old work") + 1].trim(),
+            "│                                                          │".trim()
+        );
+        assert!(list[at("old work") + 2].starts_with("│ /tmp/"), "{list:?}");
         assert!(all.contains("title    Parser"), "{all}");
         assert!(all.contains("❯ fix the parser"), "{all}");
         assert!(all.contains("  fixed"), "{all}");

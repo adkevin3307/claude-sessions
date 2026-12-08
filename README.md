@@ -18,17 +18,17 @@ keyboard, and clean up what moved and deleted folders left behind.
 ```
  claude-sessions  ~/.claude  6 sessions in 3 folders · 2 running                                            1/6
 ╭ Sessions ────────────────────────────────────────────╮╭ Session ─────────────────────────────────────────────╮
-│~/Projects/api                             3 sessions ││title    Rate limiter                                 █
-│  ● Rate limiter · add a token b…      now   12.3 MiB ││prompt   add a token bucket rate limiter to the public█
-│    Flaky orders test · why does…   3h ago    4.2 MiB ││         endpoints                                    █
-│    bump axum to 0.9 and fix wha…   2d ago   20.0 MiB ││id       00000000-0000-0000-5111-111111111111         █
-│~/Projects/web                             2 sessions ││folder   ~/Projects/api                               █
-│  ● Chart flicker · the dashboar…  10m ago    2.0 MiB ││branch   main                                         █
-│    設定ページの翻訳 · translate…   5d ago  879.2 KiB ││started  2026-12-01 17:00 (7d ago)                    █
-│~/notes                                     1 session ││updated  2026-12-08 17:59 (now)                       █
-│    summarize this week's meetin…   9d ago  293.2 KiB ││size     12.3 MiB · 2 prompts                         █
-│                                                      ││running  busy · pid 1204577 · tmux main:@3.%7         ║
-│                                                      ││                                                      ║
+│ ~/Projects/api                                       ││title    Rate limiter                                 █
+│   ● Rate limiter                                 now ││prompt   add a token bucket rate limiter to the public█
+│     Flaky orders test                             3h ││         endpoints                                    █
+│     bump axum to 0.9 and fix what breaks          2d ││id       00000000-0000-0000-5111-111111111111         █
+│                                                      ││folder   ~/Projects/api                               █
+│ ~/Projects/web                                       ││branch   main                                         █
+│   ● Chart flicker                                10m ││started  2026-12-01 17:00 (7d ago)                    █
+│     設定ページの翻訳                              5d ││updated  2026-12-08 18:05 (now)                       █
+│                                                      ││size     12.3 MiB · 2 prompts                         █
+│ ~/notes                                              ││running  busy · pid 1204577 · tmux main:@3.%7         ║
+│     summarize this week's meeting notes           9d ││                                                      ║
 │                                                      ││❯ add a token bucket rate limiter to the public       ║
 │                                                      ││  endpoints                                           ║
 │                                                      ││                                                      ║
@@ -41,10 +41,10 @@ busy.)*
 
 ## Features
 
-- **Every session in one list**, grouped by the folder it was started in,
-  newest first, each with its title (the one given with `/rename`, or Claude
-  Code's own) beside its first prompt, when it last changed and its size. A
-  running session has a dot: yellow while it works, green while it waits.
+- **Every session in one list**, under the folder it was started in, newest
+  first, each with its title (the one given with `/rename`, or Claude Code's
+  own, else its first prompt) and how long ago it last changed. A running
+  session has a dot: yellow while it works, green while it waits.
 - **A preview** of the selected session: its details, and the conversation
   (the prompts and Claude's replies, without tool calls), read in the
   background, so 80 MB transcripts don't hold anything up.
@@ -125,14 +125,14 @@ inside it; the default folder's is `~/.claude.json`).
 ## Layout
 
 ```
-╭ Sessions ───────────────────────────╮╭ Session ────────────────────────────╮
-│ folder                   N sessions ││ title, first prompt, id, folder,    │
-│   ● title · first prompt  time size ││ branch, started, updated, size,     │
-│     title · first prompt  time size ││ running                             │
-│ folder                   N sessions ││                                     │
-│     title · first prompt  time size ││ ❯ a prompt                          │
-│                                     ││   Claude's reply                    │
-╰─────────────────────────────────────╯╰─────────────────────────────────────╯
+╭ Sessions ────────────────────────────╮╭ Session ─────────────────────────────╮
+│ ~/Projects/folder                    ││ title, first prompt, id, folder,     │
+│   ● title                        age ││ branch, started, updated, size,      │
+│     title                        age ││ running                              │
+│                                      ││                                      │
+│ ~/Projects/other                     ││ ❯ a prompt                           │
+│     title                        age ││   Claude's reply                     │
+╰──────────────────────────────────────╯╰──────────────────────────────────────╯
  key hints / status
 ```
 
@@ -140,8 +140,10 @@ On terminals narrower than 100 columns the preview moves below the list. Both
 show a scrollbar on their right border when they don't fit, as in track,
 monitor and git-graph. The focused pane has a highlighted border; `←`/`→` move
 focus between the list and the preview, and `j`/`k` and paging move the
-selection in the list and scroll the preview. Folders' headings only label
-the list: the selection moves from session to session, passing over them.
+selection in the list and scroll the preview. Folders' headings (the path
+in gray, the folder's own name in blue) only label the list, a blank row
+apart: the selection moves from session to session, passing over them. The
+first prompt, the size and the rest are in the preview.
 
 ## Keys
 
