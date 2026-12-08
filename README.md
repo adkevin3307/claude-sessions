@@ -49,9 +49,9 @@ busy.)*
   (the prompts and Claude's replies, without tool calls), read in the
   background, so 80 MB transcripts don't hold anything up.
 - **Resume** a session with `enter`, in its folder (`claude --resume` takes
-  claude-sessions' place), **fork** it with `f`, or **start** a new session in
-  its folder with `c`. A session that is running isn't started a second time:
-  `enter` switches to its tmux pane.
+  claude-sessions' place), **fork** it with `f`, or **start** a new session
+  with `c`, in its folder or any other. A session that is running isn't
+  started a second time: `enter` switches to its tmux pane.
 - **Titles** with `t`, written the way `/rename` writes them, so Claude Code
   shows them too.
 - **Delete for good** with `D`: a session with everything of its, its prompts
@@ -179,7 +179,7 @@ guideline below).
 |---|---|
 | `enter` | Resume the session in its folder; a running one: switch to its tmux pane |
 | `f` | Fork: resume the session as a new one (`--fork-session`) |
-| `c` | Start a new session in the session's folder, with a name if you give one |
+| `c` | Start a new session: in a folder you pick (the selected session's at first; `tab` completes), then with a name if you give one |
 | `t` | Give the session a title, like `/rename` |
 | `D` | Delete the session for good, with everything of its (asks first) |
 | `y` | Copy the session's id (OSC 52) |
@@ -202,6 +202,7 @@ guideline below).
 | `←`/`→`, `home`/`end`, `ctrl-a`/`ctrl-e` | Move the cursor |
 | `ctrl-u` / `ctrl-w` | Delete to start / previous word |
 | `↑`/`↓` | History (search and filter) |
+| `tab` | Complete a folder's name (new-session box) |
 | `enter` | Submit |
 | `esc`, `ctrl-c` | Cancel (`backspace` on an empty box too) |
 
@@ -379,6 +380,10 @@ terminal.
   the session's folder, in claude-sessions' place, like `exec`: when Claude
   Code ends, you are back in your shell. A folder that no longer exists is
   said so instead.
+- **New sessions** (`c`) run `claude`, with `--name` when you give a name, in
+  the folder you pick: `~` is your home folder, a relative folder is relative
+  to the one claude-sessions was started in, and `tab` completes a folder's
+  name (hidden ones once you type the `.`).
 
 ## Deleting
 

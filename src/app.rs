@@ -40,8 +40,12 @@ pub enum Mode {
     Filter,
     /// The title box (`t`): the selected session's new title, in `App::editor`.
     Title,
-    /// The new-session box (`c`): its name, if any, in `App::editor`.
-    New,
+    /// The first new-session box (`c`): the folder to start it in, in `App::editor`.
+    NewFolder,
+    /// The second new-session box: its name, if any, in `App::editor`; it starts in `dir`.
+    NewName {
+        dir: PathBuf,
+    },
     /// Deleting waits for `y`.
     Delete {
         sessions: Vec<String>,
@@ -167,6 +171,9 @@ pub struct App {
     pub launch: Option<Launch>,
     /// `claude` on the PATH, which resuming and starting sessions need.
     pub claude: Option<PathBuf>,
+    /// The folder claude-sessions was started in: a new session starts there when none is
+    /// selected, and a relative folder typed is relative to it.
+    pub cwd: PathBuf,
     pub panes: Vec<PaneLayout>,
     pub selection: Option<Selection>,
     pub help_max: u16,
@@ -207,6 +214,7 @@ impl App {
             redraw: false,
             launch: None,
             claude: find_program("claude"),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             panes: Vec::new(),
             selection: None,
             help_max: 0,
@@ -774,7 +782,8 @@ impl App {
             },
             Mode::Search => self.key_search(key),
             Mode::Filter => self.key_filter(key),
-            Mode::Title | Mode::New => self.key_box(key),
+            Mode::Title | Mode::NewName { .. } => self.key_box(key),
+            Mode::NewFolder => self.key_folder(key),
             Mode::Delete { .. } => {
                 let Mode::Delete { sessions, .. } = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
@@ -926,23 +935,106 @@ impl App {
         };
     }
 
+    /// c: asks which folder to start a new session in: the selected session's at first,
+    /// or with none (or its folder gone), the one claude-sessions was started in.
     fn open_new(&mut self) {
-        let Some(g) = self.selected_group() else {
-            return;
+        let dir = self
+            .selected_group()
+            .and_then(|g| self.groups[g].dir.clone())
+            .filter(|d| Path::new(d).is_dir())
+            .unwrap_or_else(|| self.cwd.to_string_lossy().into_owned());
+        self.editor.set_text(&tilde(&dir));
+        self.mode = Mode::NewFolder;
+    }
+
+    /// The folder `text` names: `~` is the home folder, and a relative path is relative
+    /// to the folder claude-sessions was started in.
+    pub fn new_folder(&self, text: &str) -> PathBuf {
+        let home = || {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
         };
-        match &self.groups[g].dir {
-            Some(dir) if Path::new(dir).is_dir() => {
-                self.editor.clear();
-                self.mode = Mode::New;
+        let path = match text.trim() {
+            "~" => home(),
+            t => match t.strip_prefix("~/") {
+                Some(rest) => home().join(rest),
+                None => PathBuf::from(t),
+            },
+        };
+        self.cwd.join(path)
+    }
+
+    /// Keys in the folder box: edited like the other boxes, tab completes a folder's
+    /// name, and enter goes on to the name box once it is a folder.
+    fn key_folder(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        self.status.clear();
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Char('c') if ctrl => self.mode = Mode::Normal,
+            KeyCode::Backspace if self.editor.text().is_empty() => self.mode = Mode::Normal,
+            KeyCode::Tab => self.complete_folder(),
+            KeyCode::Enter => {
+                let dir = self.new_folder(self.editor.text());
+                if dir.is_dir() {
+                    self.editor.clear();
+                    self.mode = Mode::NewName { dir };
+                } else {
+                    self.status = format!("{} isn't a folder", tilde(&dir.to_string_lossy()));
+                }
             }
-            Some(dir) => self.status = format!("{dir} no longer exists"),
-            None => self.status = "Its folder isn't known yet".into(),
+            _ => {
+                edit_input(&mut self.editor, key);
+            }
         }
     }
 
-    /// The folder a new session starts in: the selected row's.
-    pub fn new_dir(&self) -> Option<&str> {
-        self.groups.get(self.selected_group()?)?.dir.as_deref()
+    /// tab in the folder box: completes the last part of the path as far as the folders
+    /// there agree, and with `/` when only one fits; the ones that fit show below.
+    fn complete_folder(&mut self) {
+        let text = self.editor.text().to_string();
+        if text == "~" {
+            return self.editor.set_text("~/");
+        }
+        let (base, part) = text.split_at(text.rfind('/').map_or(0, |i| i + 1));
+        let dir = self.new_folder(if base.is_empty() { "." } else { base });
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    // Hidden folders only when asked for
+                    .filter(|n| {
+                        n.starts_with(part) && (part.starts_with('.') || !n.starts_with('.'))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        match names.as_slice() {
+            [] => {
+                self.status = format!(
+                    "No folder in {} starts with {part}",
+                    tilde(&dir.to_string_lossy())
+                )
+            }
+            [only] => self.editor.set_text(&format!("{base}{only}/")),
+            [first, rest @ ..] => {
+                let common = rest.iter().fold(first.as_str(), |common, n| {
+                    let len = common
+                        .char_indices()
+                        .zip(n.chars())
+                        .take_while(|((_, a), b)| a == b)
+                        .last()
+                        .map_or(0, |((i, a), _)| i + a.len_utf8());
+                    &common[..len]
+                });
+                self.editor.set_text(&format!("{base}{common}"));
+                self.status = names.join("  ");
+            }
+        }
     }
 
     fn open_title(&mut self) {
@@ -975,14 +1067,13 @@ impl App {
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
                 match mode {
                     Mode::Title => self.set_title(&text),
-                    Mode::New => {
+                    Mode::NewName { dir } => {
                         let args = if text.is_empty() {
                             Vec::new()
                         } else {
                             vec!["--name".to_string(), text]
                         };
-                        let dir = self.new_dir().map(str::to_string);
-                        self.launch_in(dir, args);
+                        self.launch_in(Some(dir.to_string_lossy().into_owned()), args);
                     }
                     _ => {}
                 }
@@ -1353,6 +1444,16 @@ fn edit_input(editor: &mut LineEditor, key: KeyEvent) -> bool {
     true
 }
 
+/// `path` with the home folder as `~`.
+pub fn tilde(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
+            format!("~{}", &path[home.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
+
 /// `name` on the PATH, if it is there.
 fn find_program(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -1590,19 +1691,42 @@ pub mod tests {
         press(&mut app, KeyCode::Char('f'));
         let launch = app.launch.take().unwrap();
         assert_eq!(launch.args, ["--resume", C, "--fork-session"]);
-        // A new session in the selected folder, with a name
+        // A new session in the selected session's folder, with a name
         app.quit = false;
         app.select(0);
         press(&mut app, KeyCode::Char('c'));
+        assert!(matches!(app.mode, Mode::NewFolder));
+        assert_eq!(app.editor.text(), tilde(&dir.to_string_lossy()));
+        press(&mut app, KeyCode::Enter);
         type_text(&mut app, "next step");
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.launch.take(),
             Some(Launch {
-                program,
-                dir,
+                program: program.clone(),
+                dir: dir.clone(),
                 args: vec!["--name".into(), "next step".into()],
             })
+        );
+        // Or in any folder, typed relative to where claude-sessions started
+        app.quit = false;
+        app.cwd = fake.root.clone();
+        press(&mut app, KeyCode::Char('c'));
+        app.editor.set_text("nowhere");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::NewFolder));
+        assert!(
+            app.status.ends_with("nowhere isn't a folder"),
+            "{}",
+            app.status
+        );
+        app.editor.set_text("a/../b");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let launch = app.launch.take().unwrap();
+        assert_eq!(
+            (launch.dir, launch.args),
+            (fake.root.join("a/../b"), vec![])
         );
         // A running session isn't resumed a second time
         app.quit = false;
@@ -1621,6 +1745,44 @@ pub mod tests {
         assert_eq!(app.status, "It is running (pid 1), but not in tmux");
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(app.status, "It is running: rename it with /rename in it");
+    }
+
+    #[test]
+    fn tab_completes_folders_in_the_new_session_box() {
+        let (fake, mut app) = fake("app-complete");
+        for d in ["alpha", "alpine", "beta", ".hidden"] {
+            std::fs::create_dir_all(fake.root.join("w").join(d)).unwrap();
+        }
+        std::fs::write(fake.root.join("w/alfile"), "").unwrap();
+        app.cwd = fake.root.clone();
+        press(&mut app, KeyCode::Char('c'));
+        // As far as the folders agree, listing them; then the one left, with a slash
+        app.editor.set_text("w/al");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.editor.text(), "w/alp");
+        assert_eq!(app.status, "alpha  alpine");
+        type_text(&mut app, "h");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.editor.text(), "w/alpha/");
+        // Hidden folders only when asked for; nothing fits: it says so
+        app.editor.set_text("w/");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.status, "alpha  alpine  beta");
+        app.editor.set_text("w/.h");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.editor.text(), "w/.hidden/");
+        app.editor.set_text("w/x");
+        press(&mut app, KeyCode::Tab);
+        assert!(app.status.starts_with("No folder in "), "{}", app.status);
+        // enter goes on to the name, in that folder
+        app.editor.set_text("w/beta");
+        press(&mut app, KeyCode::Enter);
+        let Mode::NewName { dir } = &app.mode else {
+            panic!("no name box")
+        };
+        assert_eq!(dir, &fake.root.join("w/beta"));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
     }
 
     #[test]

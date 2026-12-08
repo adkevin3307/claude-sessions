@@ -14,7 +14,7 @@ use ratatui::widgets::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Focus, Mode, Row, plural, size_text};
+use crate::app::{App, Focus, Mode, Row, plural, size_text, tilde};
 use crate::clean::{Item, Kind};
 use crate::matcher::Matcher;
 use crate::selection::{self, Pane, PaneLayout};
@@ -69,7 +69,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Search => draw_search(f, app),
         Mode::Filter => draw_filter(f, app),
         Mode::Title => draw_title(f, app),
-        Mode::New => draw_new(f, app),
+        Mode::NewFolder => draw_new_folder(f, app),
+        Mode::NewName { dir } => draw_new_name(f, app, dir),
         Mode::Delete { .. } => draw_delete(f, app),
         Mode::Clean { .. } => draw_clean(f, app),
         Mode::Normal | Mode::Help { .. } => {}
@@ -107,7 +108,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let right = format!("{at}/{shown} ");
     let line = header(
         "claude-sessions",
-        &home_path(&app.paths.config.to_string_lossy()),
+        &tilde(&app.paths.config.to_string_lossy()),
         status,
         right,
         area.width,
@@ -132,7 +133,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         let msg = if app.sessions.is_empty() {
             format!(
                 "no sessions in {}",
-                home_path(&app.paths.projects().to_string_lossy())
+                tilde(&app.paths.projects().to_string_lossy())
             )
         } else {
             "no session passes the filters (esc removes the newest)".to_string()
@@ -174,7 +175,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 fn folder_line(app: &App, g: usize, width: usize) -> Line<'static> {
     let group = &app.groups[g];
     let (path, gone) = match &group.dir {
-        Some(dir) => (home_path(dir), !Path::new(dir).exists()),
+        Some(dir) => (tilde(dir), !Path::new(dir).exists()),
         None => (group.folder.clone(), false),
     };
     let note = if gone { " (gone)" } else { "" };
@@ -290,7 +291,7 @@ fn session_details(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
         rows.push(("prompt", prompt.clone(), Style::new().fg(GRAYED)));
     }
     rows.push(("id", s.id.clone(), Style::new().fg(YELLOW)));
-    let dir = app.dir_of(i).map_or_else(|| s.folder.clone(), home_path);
+    let dir = app.dir_of(i).map_or_else(|| s.folder.clone(), tilde);
     rows.push(("folder", dir, Style::new().fg(BLUE)));
     if let Some(branch) = &info.branch {
         rows.push(("branch", branch.clone(), plain));
@@ -526,7 +527,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
             "resume it in its folder (running: switch to its tmux pane)",
         ),
         ("f", "fork: resume it as a new session"),
-        ("c", "start a new session in its folder (name optional)"),
+        ("c", "start a new session: a folder (tab completes), a name"),
         ("t", "give it a title, like /rename"),
         ("D", "delete it for good, with all of its data (asks first)"),
         ("y", "copy its id"),
@@ -538,6 +539,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("←/→ home/end ctrl-a/e", "move the cursor"),
         ("ctrl-u / ctrl-w", "delete to start / previous word"),
         ("↑/↓", "history"),
+        ("tab", "complete a folder (new session)"),
         ("enter", "submit"),
         ("esc, ctrl-c", "cancel"),
         ("Mouse", ""),
@@ -804,7 +806,7 @@ fn clean_line(item: &Item, width: usize) -> Line<'static> {
                 .as_ref()
                 .map(|h| h.to_string_lossy().into_owned())
         })
-        .map(|p| home_path(&p))
+        .map(|p| tilde(&p))
         .unwrap_or_default();
     let mut held = Vec::new();
     if item.running > 0 {
@@ -925,8 +927,25 @@ fn draw_title(f: &mut Frame, app: &App) {
     );
 }
 
-fn draw_new(f: &mut Frame, app: &App) {
-    let dir = app.new_dir().map(home_path).unwrap_or_default();
+/// The first new-session box: the folder to start in, said so when it isn't one.
+fn draw_new_folder(f: &mut Frame, app: &App) {
+    let text = app.editor.text();
+    let info = (!text.trim().is_empty() && !app.new_folder(text).is_dir())
+        .then(|| Span::styled("not a folder", Style::new().fg(RED)));
+    draw_input(
+        f,
+        "New session in",
+        "\u{f07c}",
+        text,
+        app.editor.cursor(),
+        info,
+        &[("enter", "next"), ("tab", "complete"), ("esc", "cancel")],
+    );
+}
+
+/// The second new-session box: its name, if any.
+fn draw_new_name(f: &mut Frame, app: &App, dir: &Path) {
+    let dir = tilde(&dir.to_string_lossy());
     let info = Span::styled(fit(&format!("in {dir}"), 28), Style::new().fg(DIM));
     draw_input(
         f,
@@ -1185,14 +1204,6 @@ fn highlight(text: &str, search: Option<&Matcher>, base: Style) -> Vec<Span<'sta
     }
     spans.push(Span::styled(text[pos..].to_string(), base));
     spans
-}
-
-/// `p` with the home folder as `~`.
-fn home_path(p: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && p.starts_with(&home) => format!("~{}", &p[home.len()..]),
-        _ => p.to_string(),
-    }
 }
 
 /// Display width of `s`, per grapheme cluster as ratatui draws it.
