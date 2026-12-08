@@ -2,6 +2,7 @@ mod app;
 mod clean;
 mod input;
 mod matcher;
+mod rewrite;
 mod selection;
 mod sessions;
 mod signals;
@@ -63,11 +64,13 @@ fn main() -> Result<()> {
     if let Some(sig) = result? {
         std::process::exit(signals::exit_status(sig));
     }
-    // claude takes this program's place, in the session's folder, as `exec` would
+    // claude takes this program's place, in the session's folder, as `cd <folder> &&
+    // exec claude …` would: PWD says the folder too, as the shell's cd sets it
     if let Some(launch) = app.launch.take() {
         let err = std::process::Command::new(&launch.program)
             .args(&launch.args)
             .current_dir(&launch.dir)
+            .env("PWD", &launch.dir)
             .exec();
         anyhow::bail!("can't run {}: {err}", launch.program.display());
     }

@@ -316,11 +316,15 @@ fn session_details(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
             .map(|t| format!(" · tmux {t}"))
             .unwrap_or_default();
         let color = if status == "busy" { YELLOW } else { GREEN };
-        rows.push((
-            "running",
-            format!("{status} · pid {}{tmux}", live.pid),
-            Style::new().fg(color),
-        ));
+        let text = if live.elsewhere {
+            format!(
+                "{status} · on another machine or in a container (pid {} there)",
+                live.pid
+            )
+        } else {
+            format!("{status} · pid {}{tmux}", live.pid)
+        };
+        rows.push(("running", text, Style::new().fg(color)));
     }
     labeled(&rows, width)
 }
@@ -688,7 +692,7 @@ fn draw_clean(f: &mut Frame, app: &mut App) {
     let legend = [
         (
             "folder gone",
-            "the entry, and the history folder with its sessions and memory",
+            "the entry, and its history folder (sessions, memory) unless a folder uses it",
         ),
         (
             "no sessions",
@@ -728,7 +732,9 @@ fn draw_clean(f: &mut Frame, app: &mut App) {
     .areas(inner);
     let _ = gap;
     let page = list.height.max(1) as usize;
-    let mut offset = app.clean_offset;
+    // No empty rows below the last item while earlier ones are scrolled away (the
+    // terminal got bigger)
+    let mut offset = app.clean_offset.min(items.len().saturating_sub(page));
     if *cursor < offset {
         offset = *cursor;
     } else if *cursor >= offset + page {
@@ -822,7 +828,9 @@ fn clean_line(item: &Item, width: usize) -> Line<'static> {
             format!("memory: {files}")
         });
     }
-    if item.history.is_none() {
+    if let Some(kept) = &item.kept {
+        held.push(kept.clone());
+    } else if item.history.is_none() {
         held.push("no history".into());
     } else if held.is_empty() {
         held.push("empty history".into());
@@ -854,26 +862,28 @@ fn clean_line(item: &Item, width: usize) -> Line<'static> {
 fn clean_summary(items: &[Item]) -> String {
     let chosen: Vec<&Item> = items.iter().filter(|i| i.selected).collect();
     let entries = chosen.iter().filter(|i| i.project.is_some()).count();
-    let folders = chosen
+    // What goes with the history folders that go
+    let going: Vec<&&Item> = chosen
         .iter()
         .filter(|i| i.history.is_some() && i.kind != Kind::Unused)
-        .count();
-    let sessions: usize = chosen.iter().map(|i| i.sessions.len()).sum();
-    let bytes: u64 = chosen
-        .iter()
-        .filter(|i| i.kind != Kind::Unused)
-        .map(|i| i.bytes)
-        .sum();
+        .collect();
+    let sessions: usize = going.iter().map(|i| i.sessions.len()).sum();
+    let prompts: usize = going.iter().map(|i| i.prompts).sum();
+    let bytes: u64 = going.iter().map(|i| i.bytes).sum();
     let mut parts = Vec::new();
     if entries > 0 {
         parts.push(format!("{} from the settings", plural(entries, "entry")));
     }
-    if folders > 0 {
+    if !going.is_empty() {
+        let mut held = vec![plural(sessions, "session")];
+        if prompts > 0 {
+            held.push(plural(prompts, "prompt"));
+        }
+        held.push(size_text(bytes));
         parts.push(format!(
-            "{} ({}, {})",
-            plural(folders, "history folder"),
-            plural(sessions, "session"),
-            size_text(bytes)
+            "{} ({})",
+            plural(going.len(), "history folder"),
+            held.join(", ")
         ));
     }
     parts.join(" and ")
@@ -1330,9 +1340,11 @@ mod tests {
             project: project.map(str::to_string),
             folder: String::new(),
             history: history.then(|| "/h".into()),
+            kept: None,
             sessions: vec![],
             running: 0,
             memory: 0,
+            prompts: 0,
             bytes: 1024 * sessions as u64,
             selected: true,
         };
@@ -1374,7 +1386,10 @@ mod tests {
 
     #[test]
     fn draws_the_list_the_preview_and_the_popups() {
-        let (_fake, mut app) = fake("ui-draw");
+        let (fake, mut app) = fake("ui-draw");
+        // Folders are shown from the scratch folder, wherever that is
+        let root = tilde(&fake.root.to_string_lossy());
+        let root = format!("│ {}", &root[..root.len().min(20)]);
         app.preview.page = 0;
         // It starts on the newest session, whose conversation is read
         settle(&mut app);
@@ -1392,16 +1407,13 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("fix the parser") || r.contains("bytes"))
         );
-        assert!(
-            list[at("Parser") - 1].starts_with("│ /tmp/claude-sessions-test-"),
-            "{list:?}"
-        );
+        assert!(list[at("Parser") - 1].starts_with(&root), "{list:?}");
         // A blank row between folders
         assert_eq!(
             list[at("old work") + 1].trim(),
             "│                                                          │".trim()
         );
-        assert!(list[at("old work") + 2].starts_with("│ /tmp/"), "{list:?}");
+        assert!(list[at("old work") + 2].starts_with(&root), "{list:?}");
         assert!(all.contains("title    Parser"), "{all}");
         assert!(all.contains("❯ fix the parser"), "{all}");
         assert!(all.contains("  fixed"), "{all}");
@@ -1431,6 +1443,155 @@ mod tests {
         assert!(
             rows[1].starts_with("╭ Sessions") && rows[15].starts_with("╭ Session "),
             "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn every_screen_draws_at_any_size() {
+        use crate::app::Mode;
+        use crate::sessions::Live;
+        let (fake, mut app) = fake("ui-sizes");
+        // One session running here, one on another machine
+        let ids: Vec<String> = app.sessions.iter().map(|s| s.id.clone()).collect();
+        let live = |elsewhere| Live {
+            pid: 42,
+            status: Some("busy".into()),
+            tmux: Some("main:@1.%2".into()),
+            cwd: None,
+            elsewhere,
+        };
+        app.live.insert(ids[0].clone(), live(false));
+        app.live.insert(ids[1].clone(), live(true));
+        let item = |kind, project: Option<&str>, kept: Option<&str>, running| Item {
+            kind,
+            project: project.map(str::to_string),
+            folder: "-gone".into(),
+            history: kept.is_none().then(|| fake.root.join("h")),
+            kept: kept.map(str::to_string),
+            sessions: vec![],
+            running,
+            memory: 2,
+            prompts: 3,
+            bytes: 4096,
+            selected: running == 0,
+        };
+        let items = vec![
+            item(
+                Kind::Gone,
+                Some("/gone/my_app"),
+                Some("history kept: /gone/my-app uses it"),
+                0,
+            ),
+            item(Kind::Gone, Some("/gone/busy"), None, 1),
+            item(Kind::Orphan, None, None, 0),
+            item(Kind::Unused, Some("/here"), None, 0),
+        ];
+        let sizes = [
+            (1, 1),
+            (2, 2),
+            (5, 3),
+            (12, 4),
+            (20, 6),
+            (40, 10),
+            (59, 12),
+            (80, 24),
+            (100, 30),
+            (200, 5),
+            (3, 60),
+        ];
+        // A screen: its name, and how to open it
+        type Open = Box<dyn Fn(&mut App)>;
+        let mut screens: Vec<(&str, Open)> = vec![
+            ("list", Box::new(|_| {})),
+            (
+                "preview of a session running elsewhere",
+                Box::new(|a: &mut App| {
+                    a.on_key(key('j'));
+                }),
+            ),
+            ("help", Box::new(|a: &mut App| a.on_key(key('?')))),
+            (
+                "search",
+                Box::new(|a: &mut App| {
+                    a.on_key(key('/'));
+                    a.on_key(key('x'));
+                }),
+            ),
+            ("filter", Box::new(|a: &mut App| a.on_key(key('&')))),
+            ("new folder", Box::new(|a: &mut App| a.on_key(key('c')))),
+            (
+                "new name",
+                Box::new(|a: &mut App| {
+                    a.on_key(key('c'));
+                    a.on_key(ratatui::crossterm::event::KeyEvent::from(
+                        ratatui::crossterm::event::KeyCode::Enter,
+                    ));
+                    assert!(matches!(a.mode, Mode::NewName { .. }));
+                }),
+            ),
+            // The session that isn't running
+            (
+                "title",
+                Box::new(|a: &mut App| {
+                    a.on_key(key('j'));
+                    a.on_key(key('t'));
+                    assert!(matches!(a.mode, Mode::Title));
+                }),
+            ),
+            (
+                "delete question",
+                Box::new(|a: &mut App| {
+                    a.on_key(key('j'));
+                    a.on_key(key('D'));
+                    assert!(matches!(a.mode, Mode::Delete { .. }));
+                }),
+            ),
+        ];
+        screens.push((
+            "clean",
+            Box::new(move |a: &mut App| {
+                a.mode = Mode::Clean {
+                    items: items.clone(),
+                    cursor: 1,
+                    confirm: false,
+                };
+            }),
+        ));
+        for (name, open) in &screens {
+            for &(w, h) in &sizes {
+                app.mode = Mode::Normal;
+                app.on_key(key('g'));
+                open(&mut app);
+                let rows = screen(&mut app, w, h);
+                assert_eq!(rows.len(), h as usize, "{name} at {w}x{h}");
+            }
+        }
+        // What the new rows say, where there is room
+        app.mode = Mode::Normal;
+        app.on_key(key('G'));
+        let all = screen(&mut app, 160, 30).join("\n");
+        assert!(
+            all.contains("on another machine or in a container (pid 42 there)"),
+            "{all}"
+        );
+        screens.last().unwrap().1(&mut app);
+        let all = screen(&mut app, 160, 30).join("\n");
+        assert!(all.contains("history kept: /gone/my-app uses it"), "{all}");
+        assert!(all.contains("[-] folder gone /gone/busy"), "{all}");
+        // The question, at every size too
+        if let Mode::Clean { confirm, .. } = &mut app.mode {
+            *confirm = true;
+        }
+        for &(w, h) in &sizes {
+            screen(&mut app, w, h);
+        }
+        let all = screen(&mut app, 160, 30).join("\n");
+        assert!(all.contains("Remove 3 items for good"), "{all}");
+        assert!(
+            all.contains(
+                "2 entries from the settings and 1 history folder (0 sessions, 3 prompts, 4.0 KiB)"
+            ),
+            "{all}"
         );
     }
 

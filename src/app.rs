@@ -4,8 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
@@ -145,12 +146,13 @@ pub struct App {
     pub offset: usize,
     /// Rows of the list that fit.
     pub page: usize,
-    /// Project folders by their folder under `projects/`, from the settings.
-    projects: HashMap<String, String>,
+    /// Project folders by their folder under `projects/`, from the settings: more than
+    /// one where their names differ only in characters other than letters and digits.
+    projects: HashMap<String, Vec<String>>,
     pub live: HashMap<String, Live>,
     live_read: Instant,
     /// Session infos being read in the background.
-    reading: Option<Receiver<(String, Info)>>,
+    reading: Option<Reading>,
     pub focus: Focus,
     pub preview: Preview,
     pub search: Option<Matcher>,
@@ -253,9 +255,14 @@ impl App {
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|v| {
                 v["projects"].as_object().map(|o| {
-                    o.keys()
-                        .map(|k| (sessions::folder_name(k), k.clone()))
-                        .collect()
+                    let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
+                    for k in o.keys() {
+                        by_folder
+                            .entry(sessions::folder_name(k))
+                            .or_default()
+                            .push(k.clone());
+                    }
+                    by_folder
                 })
             })
             .unwrap_or_default();
@@ -267,7 +274,7 @@ impl App {
             .filter(|s| s.info.is_none())
             .map(|s| (s.id.clone(), s.path.clone()))
             .collect();
-        self.reading = (!todo.is_empty()).then(|| read_infos(todo));
+        self.reading = (!todo.is_empty()).then(|| Reading::start(todo));
         self.preview.id = None;
         self.preview.wrapped = None;
         self.regroup(keep);
@@ -282,10 +289,10 @@ impl App {
     /// Takes in what the background work has done. Returns whether it is still busy.
     pub fn work(&mut self) -> bool {
         let mut busy = false;
-        if let Some(rx) = &self.reading {
+        if let Some(reading) = &self.reading {
             let mut changed = false;
             loop {
-                match rx.try_recv() {
+                match reading.rx.try_recv() {
                     Ok((id, info)) => {
                         if let Some(&i) = self.index.get(&id) {
                             self.sessions[i].info = Some(info);
@@ -337,11 +344,35 @@ impl App {
             groups[g].sessions.push(i);
         }
         for g in &mut groups {
-            g.dir = self.projects.get(&g.folder).cloned().or_else(|| {
-                g.sessions
-                    .iter()
-                    .find_map(|&i| self.sessions[i].info.as_ref()?.cwd.clone())
-            });
+            // The folder it is for, from the settings or its sessions; when that can be
+            // more than one, one that exists
+            let mut dirs: Vec<&str> = self
+                .projects
+                .get(&g.folder)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            for &i in &g.sessions {
+                if let Some(cwd) = self.sessions[i]
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.cwd.as_deref())
+                    && !dirs.contains(&cwd)
+                {
+                    dirs.push(cwd);
+                }
+            }
+            g.dir = match dirs.as_slice() {
+                [] => None,
+                [one] => Some(one.to_string()),
+                [first, ..] => Some(
+                    dirs.iter()
+                        .find(|d| Path::new(d).is_dir())
+                        .unwrap_or(first)
+                        .to_string(),
+                ),
+            };
         }
         self.groups = groups;
         self.rebuild_rows_keeping(keep);
@@ -390,10 +421,13 @@ impl App {
     /// The working directory shown for a session's folder.
     pub fn dir_of(&self, session: usize) -> Option<&str> {
         let s = &self.sessions[session];
-        s.info
-            .as_ref()
-            .and_then(|i| i.cwd.as_deref())
-            .or_else(|| self.projects.get(&s.folder).map(String::as_str))
+        s.info.as_ref().and_then(|i| i.cwd.as_deref()).or_else(|| {
+            let dirs = self.projects.get(&s.folder)?;
+            dirs.iter()
+                .find(|d| Path::new(d).is_dir())
+                .or(dirs.first())
+                .map(String::as_str)
+        })
     }
 
     /// The text a search or filter looks at: titles, first prompt, folder, branch, id.
@@ -911,6 +945,13 @@ impl App {
 
     /// Switches to the tmux pane of a running session.
     fn switch_to(&mut self, live: &Live) {
+        if live.elsewhere {
+            self.status = format!(
+                "It is running on another machine or in a container (pid {} there)",
+                live.pid
+            );
+            return;
+        }
         let Some(pane) = &live.tmux else {
             self.status = format!("It is running (pid {}), but not in tmux", live.pid);
             return;
@@ -948,7 +989,8 @@ impl App {
     }
 
     /// The folder `text` names: `~` is the home folder, and a relative path is relative
-    /// to the folder claude-sessions was started in.
+    /// to the folder claude-sessions was started in. `.` and `..` are taken out the way
+    /// `cd` takes them out, from the path as written.
     pub fn new_folder(&self, text: &str) -> PathBuf {
         let home = || {
             std::env::var_os("HOME")
@@ -962,7 +1004,17 @@ impl App {
                 None => PathBuf::from(t),
             },
         };
-        self.cwd.join(path)
+        let mut out = PathBuf::new();
+        for part in self.cwd.join(path).components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     /// Keys in the folder box: edited like the other boxes, tab completes a folder's
@@ -1093,7 +1145,7 @@ impl App {
             return;
         }
         let s = &self.sessions[i];
-        match sessions::set_title(s, title) {
+        match sessions::set_title(&self.paths, s, title) {
             Ok(()) => {
                 let info = sessions::read_info(&s.path);
                 self.sessions[i].info = Some(info);
@@ -1130,7 +1182,26 @@ impl App {
         };
     }
 
+    /// Stops reading transcripts in the background, and waits until no transcript is open:
+    /// on a network folder (NFS), a file deleted while open stays as a `.nfs…` file, and
+    /// its folder can't be removed.
+    fn stop_reading(&mut self) {
+        let p = &mut self.preview;
+        if let Some(rx) = p.loading.take() {
+            p.generation.fetch_add(1, Ordering::SeqCst);
+            // It sends once, after closing the transcript
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            p.id = None;
+        }
+        if let Some(reading) = self.reading.take() {
+            reading.stop.store(true, Ordering::SeqCst);
+            drop(reading.rx);
+            let _ = reading.thread.join();
+        }
+    }
+
     fn delete(&mut self, ids: &[String]) {
+        self.stop_reading();
         let doomed: Vec<&Session> = ids
             .iter()
             .filter_map(|id| self.index.get(id).map(|&i| &self.sessions[i]))
@@ -1188,17 +1259,20 @@ impl App {
                 self.status = "Cancelled".into();
                 return;
             }
+            let items = std::mem::take(items);
+            self.mode = Mode::Normal;
+            self.stop_reading();
             let chosen: Vec<&Item> = items.iter().filter(|i| i.selected).collect();
             let done = clean::apply(&self.paths, &chosen);
-            self.mode = Mode::Normal;
             self.load();
             self.status = match done.errors.first() {
                 Some(e) => e.clone(),
                 None => format!(
-                    "Removed {} from the settings and {}, deleting {} ({})",
+                    "Removed {} from the settings and {}, deleting {} and {} ({})",
                     plural(done.entries, "entry"),
                     plural(done.folders, "history folder"),
                     plural(done.deleted.sessions, "session"),
+                    plural(done.deleted.prompts, "prompt"),
                     size_text(done.deleted.bytes),
                 ),
             };
@@ -1409,18 +1483,30 @@ impl App {
     }
 }
 
-/// Reads the sessions' infos in the background, in list order (newest first).
-fn read_infos(todo: Vec<(String, PathBuf)>) -> Receiver<(String, Info)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for (id, path) in todo {
-            // The list was read again meanwhile
-            if tx.send((id, sessions::read_info(&path))).is_err() {
-                return;
+/// Sessions' infos being read in the background, in list order (newest first).
+struct Reading {
+    rx: Receiver<(String, Info)>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Reading {
+    fn start(todo: Vec<(String, PathBuf)>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            for (id, path) in todo {
+                // Asked to stop, or the list was read again meanwhile
+                if stopped.load(Ordering::SeqCst)
+                    || tx.send((id, sessions::read_info(&path))).is_err()
+                {
+                    return;
+                }
             }
-        }
-    });
-    rx
+        });
+        Self { rx, stop, thread }
+    }
 }
 
 /// Editing keys shared by the input boxes, the same as in track's, monitor's and
@@ -1616,7 +1702,7 @@ pub mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(rows(&app), ["[proj]", "Parser", "", "[b]", "write docs"]);
         press(&mut app, KeyCode::Char('&'));
-        type_text(&mut app, "proj");
+        type_text(&mut app, "a/proj");
         press(&mut app, KeyCode::Enter);
         assert_eq!(rows(&app), ["[proj]", "Parser"]);
         assert_eq!(app.shown(), 1);
@@ -1624,7 +1710,7 @@ pub mod tests {
         assert!(app.search_hidden && app.filters.len() == 2);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.filters.len(), 1);
-        assert_eq!(app.status, "Filter removed: proj");
+        assert_eq!(app.status, "Filter removed: a/proj");
     }
 
     #[test]
@@ -1720,14 +1806,11 @@ pub mod tests {
             "{}",
             app.status
         );
-        app.editor.set_text("a/../b");
+        app.editor.set_text("a/./../b/");
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         let launch = app.launch.take().unwrap();
-        assert_eq!(
-            (launch.dir, launch.args),
-            (fake.root.join("a/../b"), vec![])
-        );
+        assert_eq!((launch.dir, launch.args), (fake.root.join("b"), vec![]));
         // A running session isn't resumed a second time
         app.quit = false;
         app.live.insert(
@@ -1735,16 +1818,57 @@ pub mod tests {
             Live {
                 pid: 1,
                 status: None,
-                tmux: None,
+                tmux: Some("main:@1.%2".into()),
                 cwd: None,
+                elsewhere: true,
             },
         );
         app.select(1);
         press(&mut app, KeyCode::Enter);
         assert!(app.launch.is_none() && !app.quit);
+        // Its tmux pane is another machine's: never switched to here
+        assert_eq!(
+            app.status,
+            "It is running on another machine or in a container (pid 1 there)"
+        );
+        app.live.get_mut(C).unwrap().tmux = None;
+        app.live.get_mut(C).unwrap().elsewhere = false;
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.status, "It is running (pid 1), but not in tmux");
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(app.status, "It is running: rename it with /rename in it");
+        press(&mut app, KeyCode::Char('D'));
+        assert_eq!(app.status, "It is running: quit it first");
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn deleting_right_after_start_leaves_nothing_open() {
+        // A large transcript, still being read for the preview when it is deleted: on a
+        // network folder a file deleted while open would stay as a `.nfs…` file
+        let fake = Fake::new("app-busy");
+        let dir = fake.root.join("w");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_string_lossy().into_owned();
+        let mut lines = vec![user(&dir, "big")];
+        lines.extend((0..20_000).map(|_| reply(&"x".repeat(500))));
+        fake.session(&dir, A, &lines);
+        let mut app = App::new(fake.paths.clone(), false);
+        // The preview starts reading it
+        app.work();
+        assert!(app.preview.loading());
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(
+            app.status.starts_with("Deleted 1 session"),
+            "{}",
+            app.status
+        );
+        let history = fake.paths.projects().join(sessions::folder_name(&dir));
+        let left: Vec<_> = std::fs::read_dir(&history)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty() && !history.exists(), "{left:?}");
     }
 
     #[test]
@@ -1797,9 +1921,14 @@ pub mod tests {
         let Mode::Clean { items, .. } = &app.mode else {
             panic!("not in clean mode: {}", app.status)
         };
-        // Both gone folders, and the history folders with no entry, which hold sessions
-        assert_eq!(items.len(), 4);
-        assert_eq!(items.iter().filter(|i| i.selected).count(), 2);
+        // Both gone folders; the history folders with no entry aren't offered: the
+        // folders their sessions started in exist
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|i| i.kind == clean::Kind::Gone && i.selected)
+        );
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('y'));
         assert!(matches!(app.mode, Mode::Normal));

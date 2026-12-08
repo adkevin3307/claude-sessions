@@ -12,11 +12,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use memchr::memmem;
 use serde_json::Value;
+
+use crate::rewrite;
 
 /// Where Claude Code keeps its data.
 #[derive(Clone, Debug)]
@@ -231,6 +234,29 @@ fn read_head(file: &File, info: &mut Info) {
     }
 }
 
+/// The folder a session started in, from the start of its transcript.
+pub fn read_cwd(path: &Path) -> Option<String> {
+    let mut reader = BufReader::with_capacity(64 << 10, File::open(path).ok()?);
+    let mut line = Vec::new();
+    let mut read = 0;
+    while read < HEAD_MAX {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => read += n as u64,
+        }
+        if memmem::find(&line, br#""cwd""#).is_none() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&line)
+            && let Some(dir) = v["cwd"].as_str()
+        {
+            return Some(dir.to_string());
+        }
+    }
+    None
+}
+
 fn read_tail(mut file: &File, info: &mut Info) {
     let Ok(size) = file.metadata().map(|m| m.len()) else {
         return;
@@ -366,6 +392,10 @@ pub struct Live {
     pub tmux: Option<String>,
     /// The folder it was started in. Its transcript only exists once a prompt is sent.
     pub cwd: Option<String>,
+    /// Registered on another machine sharing this home folder, or in a container: its
+    /// pid and tmux pane are that machine's, and whether it still runs can't be told from
+    /// here, so it counts as running.
+    pub elsewhere: bool,
 }
 
 /// The sessions running now, by id.
@@ -407,19 +437,43 @@ fn registrations(paths: &Paths) -> Vec<Registration> {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             };
+            let elsewhere = text("pidDomain")
+                .zip(our_domain())
+                .is_some_and(|(theirs, ours)| theirs != ours);
             Some(Registration {
                 session: v["sessionId"].as_str()?.to_string(),
-                alive: alive(pid, start.as_deref()),
+                alive: elsewhere || alive(pid, start.as_deref()),
                 live: Live {
                     pid,
                     status: text("status"),
                     tmux: text("tmux"),
                     cwd: text("cwd"),
+                    elsewhere,
                 },
                 file,
             })
         })
         .collect()
+}
+
+/// Where this program's pids are, as Claude Code writes it in a registration's
+/// `pidDomain`: `linux:<machine id>:pid:[<pid namespace>]`. A registration from another
+/// machine (a home folder shared over the network) or container has another one.
+fn our_domain() -> Option<&'static str> {
+    static DOMAIN: OnceLock<Option<String>> = OnceLock::new();
+    DOMAIN
+        .get_or_init(|| {
+            let machine = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+                .iter()
+                .find_map(|p| fs::read_to_string(p).ok())?;
+            let namespace = fs::read_link("/proc/self/ns/pid").ok()?;
+            Some(format!(
+                "linux:{}:{}",
+                machine.trim(),
+                namespace.to_string_lossy()
+            ))
+        })
+        .as_deref()
 }
 
 /// Whether process `pid` exists and, where the system tells when it started (Linux), is
@@ -632,6 +686,10 @@ pub struct Deleted {
 
 /// Deletes sessions for good, with everything of theirs ([`Footprint`]). Running
 /// sessions are left alone: their process would only write them again.
+///
+/// Their prompts go first: when `history.jsonl` can't be rewritten (Claude Code holds
+/// it), nothing is deleted. Their transcripts go last, so a failure on the way leaves
+/// a session listed, to be deleted again.
 pub fn delete(paths: &Paths, sessions: &[&Session]) -> Deleted {
     let live = running(paths);
     let doomed: Vec<&Session> = sessions
@@ -643,7 +701,13 @@ pub fn delete(paths: &Paths, sessions: &[&Session]) -> Deleted {
     let transcripts: HashSet<&Path> = doomed.iter().map(|s| s.path.as_path()).collect();
     let mut out = Deleted::default();
     let failed = |path: &Path, e: io::Error| format!("{}: {e}", path.display());
-    // Everything else first and the transcripts last, so a failure leaves a session listed
+    match drop_history(&paths.history(), &ids) {
+        Ok(n) => out.prompts = n,
+        Err(e) => {
+            out.errors.push(failed(&paths.history(), e));
+            return out;
+        }
+    }
     for (path, size) in footprint(paths, &doomed).files {
         if transcripts.contains(path.as_path()) {
             continue;
@@ -652,10 +716,6 @@ pub fn delete(paths: &Paths, sessions: &[&Session]) -> Deleted {
             Ok(()) => out.bytes += size,
             Err(e) => out.errors.push(failed(&path, e)),
         }
-    }
-    match drop_history(&paths.history(), &ids) {
-        Ok(n) => out.prompts = n,
-        Err(e) => out.errors.push(failed(&paths.history(), e)),
     }
     for s in &doomed {
         let size = disk_size(&s.path);
@@ -667,16 +727,42 @@ pub fn delete(paths: &Paths, sessions: &[&Session]) -> Deleted {
             Err(e) => out.errors.push(failed(&s.path, e)),
         }
         // A project folder left empty goes too (one with memory stays)
-        let _ = fs::remove_dir(paths.projects().join(&s.folder));
+        remove_if_empty(&paths.projects().join(&s.folder));
     }
     out
 }
 
+/// Removes a folder if it is empty. On a network folder (NFS) a file deleted while
+/// still open, even just closed, stays a moment as a `.nfs…` file that goes by itself:
+/// while nothing else is left, it is waited for, a few seconds at most.
+pub fn remove_if_empty(path: &Path) {
+    for _ in 0..10 {
+        if fs::remove_dir(path).is_ok() {
+            return;
+        }
+        let only_nfs = fs::read_dir(path).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .all(|e| e.file_name().to_string_lossy().starts_with(".nfs"))
+        });
+        if !only_nfs {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// Removes a file, or a folder with everything in it (a link, not what it points to).
+/// Something already gone, removed by another program meanwhile, is as good as removed.
 fn remove(path: &Path) -> io::Result<()> {
-    if path.symlink_metadata()?.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
+    let removed = match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -701,60 +787,52 @@ fn split_history<'a>(text: &'a [u8], ids: &HashSet<&str>) -> (Vec<&'a [u8]>, usi
     (kept, dropped)
 }
 
-/// Removes the sessions' prompts from `history.jsonl`, rewriting it whole and in one step
-/// (with its permissions). Running sessions append to it, so when it changes meanwhile,
+/// Removes the sessions' prompts from `history.jsonl`, under Claude Code's lock
+/// ([`rewrite::rewrite`]). Running sessions append to it, so when it changes meanwhile,
 /// it is read again.
 fn drop_history(path: &Path, ids: &HashSet<&str>) -> io::Result<usize> {
-    if ids.is_empty() {
-        return Ok(0);
+    let none = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    // Nothing of theirs in it: it isn't touched, nor its lock taken
+    match fs::read(path) {
+        Ok(text) if split_history(&text, ids).1 > 0 => {}
+        Err(e) if !none(&e) => return Err(e),
+        _ => return Ok(0),
     }
-    for _ in 0..5 {
-        let before = match fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        let text = fs::read(path)?;
-        let (kept, dropped) = split_history(&text, ids);
-        if dropped == 0 {
-            return Ok(0);
-        }
-        let tmp = path.with_extension("jsonl.claude-sessions");
-        let mut out = File::create(&tmp)?;
-        out.set_permissions(before.permissions())?;
-        for line in kept {
-            out.write_all(line)?;
-        }
-        out.sync_all()?;
-        drop(out);
-        let now = fs::metadata(path)?;
-        if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
-            let _ = fs::remove_file(&tmp);
-            continue;
-        }
-        fs::rename(&tmp, path)?;
-        return Ok(dropped);
+    let dropped = rewrite::rewrite(path, |text| {
+        let (kept, dropped) = split_history(text, ids);
+        Ok((dropped > 0).then(|| (kept.concat(), dropped)))
+    });
+    match dropped {
+        Ok(n) => Ok(n.unwrap_or(0)),
+        Err(e) if none(&e) => Ok(0),
+        Err(e) => Err(e),
     }
-    Err(io::Error::other(
-        "it kept changing while being rewritten; try again",
-    ))
 }
 
 /// Gives a session a title the way `/rename` does: in `custom-title.json` beside the
 /// transcript, and as `custom-title` and `agent-name` lines at its end. The transcript
 /// keeps its modification time, so the session keeps its place in the list.
-pub fn set_title(s: &Session, title: &str) -> io::Result<()> {
+///
+/// A running session is left alone (checked again here): it is renamed with `/rename`
+/// in it, and it writes its transcript itself.
+pub fn set_title(paths: &Paths, s: &Session, title: &str) -> io::Result<()> {
+    if running(paths).contains_key(&s.id) {
+        return Err(io::Error::other(
+            "it is running: rename it with /rename in it",
+        ));
+    }
     let quoted = serde_json::to_string(title)?;
     let id = serde_json::to_string(&s.id)?;
     let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+    // The transcript first: one deleted meanwhile gets nothing written beside it
+    let mut file = OpenOptions::new().read(true).append(true).open(&s.path)?;
+    let modified = file.metadata()?.modified()?;
     let side = s.side_folder();
     fs::create_dir_all(&side)?;
     fs::write(
         side.join("custom-title.json"),
         format!(r#"{{"customTitle":{quoted},"by":"user","at":"{at}"}}"#),
     )?;
-    let modified = fs::metadata(&s.path)?.modified()?;
-    let mut file = OpenOptions::new().read(true).append(true).open(&s.path)?;
     let mut lines = String::new();
     // Start on a line of its own, whatever the transcript ends with
     if file.metadata()?.len() > 0 {
@@ -1137,7 +1215,7 @@ mod tests {
             .unwrap();
         let mut s = list(&fake.paths).remove(0);
 
-        set_title(&s, "Named \"one\"").unwrap();
+        set_title(&fake.paths, &s, "Named \"one\"").unwrap();
         s.info = Some(read_info(&s.path));
         assert_eq!(s.title(), Some("Named \"one\""));
         let text = fs::read_to_string(&path).unwrap();
@@ -1151,5 +1229,68 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), t);
         let json = fs::read_to_string(s.side_folder().join("custom-title.json")).unwrap();
         assert!(json.starts_with(r#"{"customTitle":"Named \"one\"","by":"user","at":"20"#));
+        // Deleted meanwhile: nothing is written beside it
+        fs::remove_dir_all(s.side_folder()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(set_title(&fake.paths, &s, "late").is_err());
+        assert!(!s.side_folder().exists() && !path.exists());
+    }
+
+    #[test]
+    fn a_held_history_lock_deletes_nothing() {
+        let fake = Fake::new("delete-lock");
+        let p = &fake.paths;
+        let path = fake.session("/w", A, &[user("/w", "bye")]);
+        fake.write(&format!("file-history/{A}/abc@v1"), "old");
+        let history = format!("{}\n", json!({"display": "bye", "sessionId": A}));
+        fake.write("history.jsonl", &history);
+        fs::create_dir(p.config.join("history.jsonl.lock")).unwrap();
+        let sessions = list(p);
+        let done = delete(p, &[&sessions[0]]);
+        assert_eq!((done.sessions, done.bytes, done.prompts), (0, 0, 0));
+        assert!(
+            done.errors[0].contains("Claude Code is writing it"),
+            "{:?}",
+            done.errors
+        );
+        assert!(path.exists() && p.config.join(format!("file-history/{A}")).exists());
+        assert_eq!(fs::read_to_string(p.history()).unwrap(), history);
+        // With nothing of theirs in it, history.jsonl isn't touched, nor its lock needed
+        fake.write("history.jsonl", "");
+        let done = delete(p, &[&sessions[0]]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.sessions, 1);
+    }
+
+    #[test]
+    fn sessions_registered_elsewhere_count_as_running() {
+        let Some(ours) = our_domain() else {
+            return;
+        };
+        let fake = Fake::new("elsewhere");
+        let p = &fake.paths;
+        fake.session("/w", A, &[user("/w", "here")]);
+        fake.session("/w", B, &[user("/w", "there")]);
+        // Our own pid, from another machine: not ours to judge
+        let me = std::process::id();
+        fake.write(
+            &format!("sessions/{me}.json"),
+            &json!({"pid": me, "sessionId": A, "pidDomain": ours}).to_string(),
+        );
+        fake.write(
+            "sessions/2147483647.json",
+            &json!({"pid": 2147483647u32, "sessionId": B, "tmux": "main:@1.%2",
+                "pidDomain": "linux:0123456789abcdef0123456789abcdef:pid:[4026531836]"})
+            .to_string(),
+        );
+        let live = running(p);
+        assert!(!live[A].elsewhere);
+        assert!(live[B].elsewhere, "a process that would be gone here");
+        // Neither deleted, and the other machine's registration isn't taken for stale
+        let sessions = list(p);
+        let all: Vec<&Session> = sessions.iter().collect();
+        assert_eq!(delete(p, &all).sessions, 0);
+        assert!(p.config.join("sessions/2147483647.json").exists());
+        assert!(set_title(p, &sessions[0], "x").is_err());
     }
 }

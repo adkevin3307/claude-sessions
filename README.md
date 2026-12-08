@@ -59,7 +59,10 @@ busy.)*
   [Deleting](#deleting).
 - **Clean mode** (`C`, or `claude-sessions clean`): the entries Claude Code
   keeps for folders that are gone or have no sessions, and history folders no
-  entry points to. See [Clean mode](#clean-mode).
+  entry points to, never one a folder that exists may own. See
+  [Clean mode](#clean-mode).
+- **Every change it makes on disk** is listed in
+  [What it changes on disk](#what-it-changes-on-disk-key-by-key).
 - **Search** (`/`) and **filters** (`&`) over titles, first prompts, folders,
   branches and ids, the same as in track, monitor and git-graph.
 
@@ -372,18 +375,23 @@ terminal.
   places, and keeps the transcript's modification time, so the session keeps
   its place in the list.
 - **Running sessions.** Claude Code registers every running session in
-  `~/.claude/sessions/<pid>.json`, with what it is doing and its tmux pane; a
-  registration whose process is gone, or whose pid now belongs to another
-  process, doesn't count. Running sessions are checked every 2 seconds. They
-  can't be renamed (use `/rename` in them) or deleted.
+  `~/.claude/sessions/<pid>.json`, with what it is doing and its tmux pane,
+  and updates it when `/clear` or `/resume` moves the process to another
+  session. A registration whose process is gone, or whose pid now belongs to
+  another process, doesn't count. One made on another machine that shares
+  this home folder, or in a container (its `pidDomain` isn't this machine's),
+  can't be checked from here, so it counts as running. Running sessions are
+  checked every 2 seconds. They can't be renamed (use `/rename` in them) or
+  deleted, and `enter` switches to one instead of starting it a second time.
 - **Resuming** runs `claude --resume <id>` (with `--fork-session` for `f`) in
   the session's folder, in claude-sessions' place, like `exec`: when Claude
   Code ends, you are back in your shell. A folder that no longer exists is
   said so instead.
 - **New sessions** (`c`) run `claude`, with `--name` when you give a name, in
   the folder you pick: `~` is your home folder, a relative folder is relative
-  to the one claude-sessions was started in, and `tab` completes a folder's
-  name (hidden ones once you type the `.`).
+  to the one claude-sessions was started in, `.` and `..` are taken out as
+  `cd` takes them out, and `tab` completes a folder's name (hidden ones once
+  you type the `.`).
 
 ## Deleting
 
@@ -393,18 +401,16 @@ session can't be deleted (quit it first).
 
 | What | Where (in `~/.claude`) |
 |---|---|
-| The transcript | `projects/<folder>/<id>.jsonl` |
+| Its prompts in the prompt box's `↑` history | its lines in `history.jsonl` |
 | Subagents' transcripts, large tool results, the title | `projects/<folder>/<id>/` |
 | File history, which `/rewind` restores code from | `file-history/<id>/` |
 | Saved environment, tasks, to-do lists, debug logs | `session-env/<id>/`, `tasks/<id>/`, `todos/<id>*`, `debug/<id>*` |
-| Its prompts in the prompt box's `↑` history | its lines in `history.jsonl` |
 | Registrations left by a process that is gone | `sessions/<pid>.json` and `sessions/<pid>.*.key` |
+| The transcript, last | `projects/<folder>/<id>.jsonl` |
 
 A folder under `projects/` left empty goes too; one that holds Claude's
-memory (`memory/`) stays. `history.jsonl` is rewritten in one step, keeping
-its permissions, and read again if a running session wrote to it meanwhile.
-Claude Code's own backups of its settings and its statistics cache, which
-mention sessions too, are left as they are.
+memory (`memory/`) stays. The order, the locks and the checks are in
+[What it changes on disk](#what-it-changes-on-disk-key-by-key).
 
 ## Clean mode
 
@@ -416,37 +422,205 @@ folders leaves entries and history folders behind. `C` (or
 
 | Kind | What it is | Removing it removes |
 |---|---|---|
-| folder gone | An entry whose folder no longer exists | The entry, and the history folder with its sessions and memory |
+| folder gone | An entry whose folder no longer exists | The entry, and its history folder with its sessions and memory; when a folder that exists may own that history folder, the entry only (the item says `history kept`) |
 | no sessions | An entry whose folder exists but has no sessions | The entry only: Claude Code forgets the folder's settings (its memory stays) |
-| no project | A history folder no entry points to | The history folder, with its sessions and memory |
+| no project | A history folder no entry points to, which no folder that exists can own | The history folder, with its sessions and memory |
 
+- A history folder is never offered when a folder that exists may be its
+  owner: one of its sessions started there, or the folder its name stands
+  for exists (`-` stands for `/`, `.`, `_`, a space and more, so
+  `~/Projects/my_app` and `~/Projects/my-app` share one). Whatever can't be
+  told (a folder that can't be read, a network folder that doesn't answer) is
+  left out.
 - At first only what loses nothing is selected: no sessions, no memory, and
   not the settings of a folder that still exists. Each item says what it
   holds (`2 sessions`, `memory: 4 files`, `empty history`).
 - Sessions are deleted as `D` does, with everything of theirs. Clean mode never
   touches a running session: an item with one can't be selected, counting a
   Claude Code just started in the folder (it has no transcript until its first
-  prompt), and each item is checked again when you press `y`.
+  prompt), and everything is checked again when you press `y`.
 - The settings file is changed by cutting the entries out of its text: the
-  rest stays byte for byte as Claude Code wrote it. It is written in one step,
-  keeping its permissions (it holds your account), and read again if a
-  running session wrote to it meanwhile; a running session may still write an
-  entry back when it saves its settings.
+  rest stays byte for byte as Claude Code wrote it, and the result is checked
+  before it replaces the file.
+
+## What it changes on disk, key by key
+
+Everything claude-sessions reads, writes, deletes and runs. Paths are in
+`~/.claude` (or `$CLAUDE_CONFIG_DIR`) unless they start with `~/`; the
+settings file is `~/.claude.json` (`.claude.json` inside
+`$CLAUDE_CONFIG_DIR`).
+
+**Always (starting, `r`, and every 2 seconds)**
+
+| | |
+|---|---|
+| Reads | `projects/*/`: the transcripts (`<id>.jsonl`) and their sizes and times; each transcript's first lines (up to 4 MiB) and last ones (256 KiB, up to 4 MiB), in the background; `projects/<folder>/<id>/custom-title.json`; which folders the settings have entries for (`projects`, nothing else); the selected session's whole transcript, in the background, for the preview |
+| Checks | `sessions/*.json` every 2 seconds, and for each whether its process runs: `kill(pid, 0)` (signal 0 sends nothing; it asks whether the process exists) and `/proc/<pid>/stat` (when it started); once, `/etc/machine-id` and `/proc/self/ns/pid` (where this machine's pids are); whether folders exist (a heading says `(gone)`); `claude` on the `PATH` |
+| Writes | Nothing |
+
+Moving, searching, filtering, the help, scrolling and the mouse wheel only
+read.
+
+**`y`, and dragging over text**
+
+| | |
+|---|---|
+| Writes | The text to the clipboard, as an OSC 52 escape sequence to the terminal |
+| Files | Nothing |
+
+**`enter` (resume), `f` (fork), `c` (new)**
+
+| | |
+|---|---|
+| Checks | The folder exists (the session's, from its transcript, else the settings; or the one typed for `c`) and `claude` is on the `PATH`; otherwise it only says so |
+| Runs | `claude --resume <id>` (`enter`), `claude --resume <id> --fork-session` (`f`), `claude` or `claude --name <name>` (`c`), in that folder with `PWD` set to it, in claude-sessions' place (`exec`): the terminal is restored first, and when Claude Code ends you are back in your shell |
+| A running session | `enter` runs `tmux switch-client -t <pane>`, to the pane in its registration, instead; when it isn't in tmux, or is registered on another machine or in a container, it only says so. `f` forks it: Claude Code reads it and starts a new session |
+| `c` also reads | The names of the folders in the folder being typed, for `tab` |
+
+**`t` (title)**
+
+| | |
+|---|---|
+| Refuses | A running session: when `t` is pressed, and again before writing |
+| Writes | `projects/<folder>/<id>/custom-title.json`, made or replaced whole: `{"customTitle":…,"by":"user","at":…}`; two lines added at the end of the transcript, `{"type":"custom-title",…}` and `{"type":"agent-name",…}`, as `/rename` writes them |
+| Then | Sets the transcript's modification time back to what it was, so the session keeps its place in the list |
+
+A transcript deleted meanwhile gets nothing written beside it.
+
+**`D` (delete)**
+
+It asks first, listing what goes and its size; nothing happens without `y`.
+Then, in this order:
+
+1. claude-sessions stops its own background reading, so that no transcript
+   is open while it is deleted (on NFS a file deleted while open stays as a
+   `.nfs…` file).
+2. It checks again that the session isn't running; a running one is left
+   alone.
+3. `history.jsonl`, if it holds the session's prompts: it takes Claude Code's
+   lock on it (by creating the folder `history.jsonl.lock`; it waits up to 3
+   seconds while Claude Code holds it, and never removes a lock it didn't
+   make), reads it, writes the other lines to
+   `history.jsonl.claude-sessions-<pid>` with the same permissions, checks
+   that `history.jsonl` didn't change meanwhile (size, time, inode; if it did,
+   it starts again, at most 5 times), and renames the new file over it in one
+   step; then it removes the lock folder. If this fails, nothing is deleted.
+4. The rest of the session: `projects/<folder>/<id>/`, `file-history/<id>/`,
+   `session-env/<id>/`, `tasks/<id>/`, `todos/<id>*`, `debug/<id>*`, and its
+   registrations left by processes that are gone (`sessions/<pid>.json`,
+   `sessions/<pid>.*.key`; never one from another machine or container).
+5. The transcript, `projects/<folder>/<id>.jsonl`, last, so that a failure on
+   the way leaves the session listed, to be deleted again.
+6. `projects/<folder>/`, if nothing is left in it, waiting up to 3 seconds for
+   `.nfs…` files to go.
+
+**`C` (clean mode), or `claude-sessions clean`**
+
+Opening it only reads: the settings' `projects`, whether each of those
+folders exists, the history folders under `projects/` and the first lines of
+their transcripts (the folders they started in), the names of the folders on
+the way from `/` to the folder a history folder's name stands for, `memory/`,
+sizes, registrations, and `history.jsonl` (to count prompts). `space` and `a`
+only select (`a` selects every item that isn't running, or none when they
+all are). `enter` asks, in one
+line, what goes; nothing happens without `y`. Then, in this order:
+
+1. claude-sessions stops its own background reading, as `D` does.
+2. It checks every selected item again: no session in it runs (counting a
+   Claude Code just started in its folder); a gone folder is still gone, and
+   a folder with no sessions still exists and still has none; no session was
+   added to its history folder; no folder that exists can own it now. An item
+   that fails stays, and the reason is shown.
+3. The settings, for the entries of the items left: it takes Claude Code's
+   lock on them (the folder `~/.claude.json.lock`, as for `history.jsonl`),
+   reads `~/.claude.json`, cuts those entries out of `projects` in its text,
+   checks that the result is still JSON and says exactly what the original
+   said without those entries, writes it to
+   `~/.claude.json.claude-sessions-<pid>` with the same permissions, checks
+   that `~/.claude.json` didn't change meanwhile, and renames the new file
+   over it in one step; then it removes the lock folder. If this fails,
+   nothing is removed.
+4. For each item whose history folder goes: its sessions are deleted as `D`
+   deletes them (steps 2 to 5, their prompts first), then the history folder
+   with everything left in it, `memory/` included, waiting up to 3 seconds for
+   `.nfs…` files. If one of its sessions couldn't be deleted, the folder stays.
+5. A "no sessions" item's history folder (memory only) goes only if it is
+   empty.
+
+**Never touched**
+
+- A running session: its transcript, its other files and its prompts.
+- The project folders themselves: only their names and whether they exist
+  are read.
+- In `~/.claude`: `settings.json`, `CLAUDE.md`, credentials, plugins, skills,
+  `shell-snapshots/`, `stats-cache.json`, and `backups/`, Claude Code's own
+  copies of `~/.claude.json` (they still hold removed entries; Claude Code
+  keeps the last 5).
+- In `~/.claude.json`: everything but the entries clean mode removes.
+- The network: claude-sessions makes no network connection.
+
+**Differences from `claude purge`**
+
+Claude Code (2.1.339) has `claude purge <folder>`, which deletes a folder's
+data. Clean mode's "folder gone" differs on purpose:
+
+| | `claude purge` | claude-sessions |
+|---|---|---|
+| A history folder that a folder that exists shares (`my_app` renamed `my-app`) | Deleted, with that folder's sessions and memory | Kept; only the entry goes |
+| Prompts in `history.jsonl` | Those typed in the folder (by its path), also ones without a session id | Those of the sessions deleted (by session id) |
+| `session-env/`, `todos/`, registrations of processes that are gone | Left | Deleted with their session |
+| `state/deleted-transcripts/` | A record per deleted transcript, so that a session still running doesn't save it again | Nothing: running sessions are never deleted |
+| `~/.claude.json` | Written anew (numbers reformatted), a copy in `backups/` | The entries cut out of the text, the rest byte for byte, no copy |
+
+**Limits**
+
+- Whether a folder is gone is judged on this machine. If another machine uses
+  the same home folder (a home on NFS), a project on that machine's own disk
+  (outside the shared home: `/tmp`, `/mnt`, a local drive) looks gone here,
+  and so does a folder on a drive that isn't mounted. Read the paths before
+  removing.
+- A session registered on another machine or in a container counts as
+  running until its registration goes, so it can't be renamed or deleted
+  here. If that machine or container is gone for good, remove its
+  registration: `~/.claude/sessions/<pid>.json` and
+  `~/.claude/sessions/<pid>.*.key`, with the pid the preview shows.
+- Claude Code honors these locks when it rewrites the files (it waits, then
+  gives up, while one is held). Whether it also takes the lock for each
+  prompt it adds to `history.jsonl` couldn't be seen; the check that the file
+  didn't change before it is replaced covers that, but on NFS a line another
+  machine adds within its cache time (a few seconds) could be missed.
+- If claude-sessions is killed (`kill -9`) while it holds a lock, the lock
+  folder stays. In a test Claude Code took over a `~/.claude.json.lock` an
+  hour old by itself, within half a minute of starting; what it does with an
+  old `history.jsonl.lock` wasn't seen. Else remove the folder
+  (`rmdir ~/.claude.json.lock` or `rmdir ~/.claude/history.jsonl.lock`) when
+  no Claude Code is writing.
+- Entries removed while Claude Code sessions run stay removed as far as was
+  seen: with six sessions running and saving their settings, the entries
+  clean mode had removed were still gone more than an hour later. A folder
+  with a running session is never removed.
+- What Claude Code writes where, its locks, its registrations and their
+  `pidDomain` were checked with Claude Code 2.1.339; a later version may
+  change them.
 
 ## Development
 
 ```sh
 cargo fmt
 cargo clippy --all-targets
-cargo test     # transcripts, titles, running sessions, deleting, clean mode, keys, drawing and wrapping tests
+cargo test     # transcripts, titles, running sessions, locks and rewrites, deleting, clean mode, keys, drawing at every size
 ```
 
-Tests work on a scratch configuration folder, never on `~/.claude`.
+Tests work on scratch configuration folders in `$TMPDIR`, never on
+`~/.claude`. Run them on a network folder too, as files deleted while open
+behave differently there: in a checkout on NFS,
+`TMPDIR=$PWD/target/nfs-tmp cargo test`.
 
 | File | Contents |
 |---|---|
 | `src/sessions.rs` | Claude Code's data: finding sessions, reading their start and end and their conversation, running sessions, titles, deleting with everything of theirs |
-| `src/clean.rs` | Clean mode: what folders left behind, and removing it (cutting entries out of the settings) |
+| `src/clean.rs` | Clean mode: what folders left behind, whose a history folder is, and removing it (cutting entries out of the settings) |
+| `src/rewrite.rs` | Rewriting `history.jsonl` and the settings under Claude Code's locks, through a temporary file |
 | `src/app.rs` | Application state: the list by folder, search and filters, background reading, key/mouse handling |
 | `src/ui.rs` | Rendering with ratatui |
 | `src/selection.rs` | Mouse text selection and copying |
