@@ -418,8 +418,10 @@ folders leaves entries and history folders behind. `C` (or
 - At first only what loses nothing is selected: no sessions, no memory, and
   not the settings of a folder that still exists. Each item says what it
   holds (`2 sessions`, `memory: 4 files`, `empty history`).
-- Sessions are deleted as `D` does, with everything of theirs. An item with a
-  running session can't be selected.
+- Sessions are deleted as `D` does, with everything of theirs. Clean mode never
+  touches a running session: an item with one can't be selected, counting a
+  Claude Code just started in the folder (it has no transcript until its first
+  prompt), and each item is checked again when you press `y`.
 - The settings file is changed by cutting the entries out of its text: the
   rest stays byte for byte as Claude Code wrote it. It is written in one step,
   keeping its permissions (it holds your account), and read again if a

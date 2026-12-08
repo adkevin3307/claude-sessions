@@ -364,6 +364,8 @@ pub struct Live {
     pub status: Option<String>,
     /// Its tmux pane, as `session:@window.%pane`.
     pub tmux: Option<String>,
+    /// The folder it was started in. Its transcript only exists once a prompt is sent.
+    pub cwd: Option<String>,
 }
 
 /// The sessions running now, by id.
@@ -412,6 +414,7 @@ fn registrations(paths: &Paths) -> Vec<Registration> {
                     pid,
                     status: text("status"),
                     tmux: text("tmux"),
+                    cwd: text("cwd"),
                 },
                 file,
             })

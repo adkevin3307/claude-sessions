@@ -11,7 +11,7 @@
 //! entries are cut out of its text ([`remove_projects`]) rather than the whole file being
 //! written anew.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::sessions::{self, Deleted, Paths, Session};
+use crate::sessions::{self, Deleted, Live, Paths, Session};
 
 /// What an item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +39,14 @@ pub struct Item {
     pub kind: Kind,
     /// The project folder: its key in the settings' `projects` (none for an orphan).
     pub project: Option<String>,
-    /// Its history folder under `projects/`, if there is one.
+    /// The name of its history folder under `projects/`.
+    pub folder: String,
+    /// Its history folder, if there is one.
     pub history: Option<PathBuf>,
     /// The sessions in the history folder.
     pub sessions: Vec<Session>,
-    /// How many of them are running (then the item can't be removed).
+    /// How many sessions run in it (then the item can't be removed): those in its history
+    /// folder, and any started in its folder that has no transcript yet.
     pub running: usize,
     /// Files in the history folder's `memory/` (Claude's notes about the project).
     pub memory: usize,
@@ -78,15 +81,16 @@ pub fn scan(paths: &Paths) -> io::Result<Vec<Item>> {
         let exists = history.is_dir();
         let mut item = Item {
             kind,
+            running: running_in(&live, project.as_deref(), folder, &sessions),
             project,
-            running: sessions.iter().filter(|s| live.contains_key(&s.id)).count(),
+            folder: folder.to_string(),
             memory: count_files(&history.join("memory")),
             bytes: sessions::disk_size(&history),
             history: exists.then_some(history),
             sessions,
             selected: false,
         };
-        item.selected = item.harmless() && item.kind != Kind::Unused;
+        item.selected = item.harmless() && item.kind != Kind::Unused && item.running == 0;
         item
     };
 
@@ -126,6 +130,24 @@ pub fn scan(paths: &Paths) -> io::Result<Vec<Item>> {
         }
     }
     Ok(out)
+}
+
+/// How many running sessions belong to an item: those in its history folder, and those
+/// started in its folder, which have no transcript until their first prompt.
+fn running_in(
+    live: &HashMap<String, Live>,
+    project: Option<&str>,
+    folder: &str,
+    sessions: &[Session],
+) -> usize {
+    live.iter()
+        .filter(|(id, l)| {
+            sessions.iter().any(|s| &s.id == *id)
+                || l.cwd
+                    .as_deref()
+                    .is_some_and(|cwd| Some(cwd) == project || sessions::folder_name(cwd) == folder)
+        })
+        .count()
 }
 
 /// The keys of the settings' `projects`, in order.
@@ -178,7 +200,8 @@ pub fn apply(paths: &Paths, items: &[&Item]) -> Cleaned {
             .clone()
             .or_else(|| item.history.as_ref().map(|h| h.display().to_string()))
             .unwrap_or_default();
-        if item.sessions.iter().any(|s| live.contains_key(&s.id)) {
+        // Again, for sessions started since the list was made
+        if running_in(&live, item.project.as_deref(), &item.folder, &item.sessions) > 0 {
             out.errors
                 .push(format!("{name}: a session in it is running, so it stays"));
             continue;
@@ -454,6 +477,39 @@ mod tests {
         v["projects"].as_object_mut().unwrap().remove("/kept");
         let out = remove_projects(&text, &keys(&["/kept"])).unwrap();
         assert_eq!(out, serde_json::to_string_pretty(&v).unwrap());
+    }
+
+    #[test]
+    fn a_running_session_without_a_transcript_keeps_its_folder() {
+        let fake = Fake::new("clean-live");
+        let p = &fake.paths;
+        let here = fake.root.join("here");
+        fs::create_dir_all(&here).unwrap();
+        let here = here.to_string_lossy().into_owned();
+        let settings = json!({"projects": {&here: {"hasTrustDialogAccepted": true}}});
+        fs::write(&p.settings, settings.to_string()).unwrap();
+        let scanned = |p: &Paths| {
+            let items = scan(p).unwrap();
+            assert_eq!(items.len(), 1);
+            items.into_iter().next().unwrap()
+        };
+        // No sessions yet: only the entry would go
+        let item = scanned(p);
+        assert_eq!((item.kind, item.running), (Kind::Unused, 0));
+        // Claude Code started there, with nothing typed yet: no transcript
+        let me = std::process::id();
+        fake.write(
+            &format!("sessions/{me}.json"),
+            &json!({"pid": me, "sessionId": A, "cwd": here}).to_string(),
+        );
+        let item = scanned(p);
+        assert_eq!((item.running, item.selected), (1, false));
+        // Selected anyway, it stays
+        let done = apply(p, &[&item]);
+        assert_eq!(done.entries, 0);
+        assert!(done.errors[0].ends_with("a session in it is running, so it stays"));
+        let text = fs::read_to_string(&p.settings).unwrap();
+        assert!(text.contains("hasTrustDialogAccepted"));
     }
 
     #[test]

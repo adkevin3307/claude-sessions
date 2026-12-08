@@ -1612,6 +1612,7 @@ pub mod tests {
                 pid: 1,
                 status: None,
                 tmux: None,
+                cwd: None,
             },
         );
         app.select(1);
