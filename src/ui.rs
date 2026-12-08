@@ -168,7 +168,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     });
 }
 
-/// A folder's heading: its path (gray once gone) and how many sessions it shows.
+/// A folder's heading, which only labels the sessions below it: its path (gray once
+/// gone) and how many sessions it shows.
 fn folder_line(app: &App, g: usize, width: usize) -> Line<'static> {
     let group = &app.groups[g];
     let shown = group.sessions.iter().filter(|&&i| app.passes(i)).count();
@@ -178,14 +179,10 @@ fn folder_line(app: &App, g: usize, width: usize) -> Line<'static> {
         Some(dir) => (home_path(dir), false),
         None => (group.folder.clone(), false),
     };
-    let room = width.saturating_sub(2 + right.width());
+    let room = width.saturating_sub(right.width());
     let dir = fit(&dir, room);
     let pad = room.saturating_sub(text_width(&dir));
     Line::from(vec![
-        Span::styled(
-            if app.is_folded(g) { "▸ " } else { "▾ " },
-            Style::new().fg(DIM),
-        ),
         Span::styled(dir, Style::new().fg(if gone { GRAYED } else { BLUE })),
         Span::raw(" ".repeat(pad)),
         Span::styled(right, Style::new().fg(DIM)),
@@ -252,18 +249,13 @@ fn session_line(app: &App, i: usize, width: usize, now: i64) -> Line<'static> {
 fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Preview;
     let row = app.selected_row();
-    let name = match row {
-        Some(Row::Folder(_)) => "Folder",
-        _ => "Session",
-    };
-    let block = panel(name, focused);
+    let block = panel("Session", focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let width = inner.width as usize;
     let details = match row {
         Some(Row::Session(i)) => session_details(app, i, width),
-        Some(Row::Folder(g)) => folder_details(app, g, width),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     // The conversation's rows, wrapped once for this session and width
     if let Some(Row::Session(i)) = row {
@@ -354,41 +346,6 @@ fn session_details(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
             format!("{status} · pid {}{tmux}", live.pid),
             Style::new().fg(color),
         ));
-    }
-    labeled(&rows, width)
-}
-
-fn folder_details(app: &App, g: usize, width: usize) -> Vec<Line<'static>> {
-    let group = &app.groups[g];
-    let mut rows: Vec<(&str, String, Style)> = Vec::new();
-    match &group.dir {
-        Some(dir) if !Path::new(dir).exists() => rows.push((
-            "folder",
-            format!("{} (gone)", home_path(dir)),
-            Style::new().fg(GRAYED),
-        )),
-        Some(dir) => rows.push(("folder", home_path(dir), Style::new().fg(BLUE))),
-        None => {}
-    }
-    let history = app.paths.projects().join(&group.folder);
-    rows.push((
-        "history",
-        home_path(&history.to_string_lossy()),
-        Style::new(),
-    ));
-    let bytes: u64 = group.sessions.iter().map(|&i| app.sessions[i].size).sum();
-    rows.push((
-        "sessions",
-        format!("{} · {}", group.sessions.len(), size_text(bytes)),
-        Style::new(),
-    ));
-    let running = group
-        .sessions
-        .iter()
-        .filter(|&&i| app.live.contains_key(&app.sessions[i].id))
-        .count();
-    if running > 0 {
-        rows.push(("running", running.to_string(), Style::new().fg(GREEN)));
     }
     labeled(&rows, width)
 }
@@ -545,19 +502,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("?", "help"),
                     ("q", "quit"),
                 ],
-                (_, Some(Row::Folder(_))) => &[
-                    ("j/k", "down/up"),
-                    ("g/G", "top/bottom"),
-                    ("/", "search"),
-                    ("n/N", "next/prev"),
-                    ("&", "filter"),
-                    ("enter", "fold"),
-                    ("c", "new"),
-                    ("D", "delete all"),
-                    ("C", "clean"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ],
                 _ => &[
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
@@ -607,15 +551,11 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
             "enter",
             "resume it in its folder (running: switch to its tmux pane)",
         ),
-        ("enter on a folder", "fold / unfold it"),
         ("f", "fork: resume it as a new session"),
         ("c", "start a new session in its folder (name optional)"),
         ("t", "give it a title, like /rename"),
-        (
-            "D",
-            "delete it for good, with all of its data (on a folder: all)",
-        ),
-        ("y", "copy its id (on a folder: its path)"),
+        ("D", "delete it for good, with all of its data (asks first)"),
+        ("y", "copy its id"),
         ("C", "clean mode: what moved and deleted folders left"),
         ("Clean mode", ""),
         ("space / a", "select / select all"),
@@ -628,7 +568,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("esc, ctrl-c", "cancel"),
         ("Mouse", ""),
         ("wheel", "scroll (ctrl: faster)"),
-        ("click", "select a session or a pane"),
+        ("click", "select a session, or the preview"),
         ("drag", "select text; copied on release"),
         ("shift-drag", "the terminal's own selection"),
         ("General", ""),
@@ -1412,7 +1352,13 @@ mod tests {
         let all = rows.join("\n");
         assert!(rows[0].starts_with(" claude-sessions "), "{all}");
         assert!(rows[0].contains("3 sessions in 2 folders"), "{all}");
-        assert!(all.contains("▾ "), "{all}");
+        // Folders' headings label their sessions: the path, then how many there are
+        let list: Vec<String> = rows.iter().map(|r| r.chars().take(60).collect()).collect();
+        let heading = list
+            .iter()
+            .find(|r| r.trim_end().ends_with("2 sessions │"))
+            .unwrap();
+        assert!(heading.starts_with("│/tmp/"), "{heading}");
         assert!(all.contains("Parser · fix the parser"), "{all}");
         assert!(all.contains("title    Parser"), "{all}");
         assert!(all.contains("❯ fix the parser"), "{all}");
@@ -1431,7 +1377,8 @@ mod tests {
         let rows = screen(&mut app, 120, 24);
         assert_eq!(rows[23].trim_end(), " Cancelled");
 
-        // Narrow: the list above the preview, and the footer keeps help and quit
+        // Narrow: the list above the preview, and the footer keeps help and quit; k
+        // stays on the first session rather than going to its folder's heading
         app.on_key(key('k'));
         let rows = screen(&mut app, 60, 30);
         assert!(
@@ -1440,7 +1387,7 @@ mod tests {
             rows[29]
         );
         assert!(
-            rows[1].starts_with("╭ Sessions") && rows[15].starts_with("╭ Folder"),
+            rows[1].starts_with("╭ Sessions") && rows[15].starts_with("╭ Session "),
             "{rows:?}"
         );
     }

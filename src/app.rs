@@ -1,6 +1,6 @@
 //! Application state and key/mouse handling.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -65,7 +65,8 @@ pub enum Mode {
 /// A row of the session list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Row {
-    /// A folder's heading (an index in `App::groups`).
+    /// A folder's heading (an index in `App::groups`): it only labels the sessions below
+    /// it, and can't be selected.
     Folder(usize),
     /// A session (an index in `App::sessions`).
     Session(usize),
@@ -130,9 +131,9 @@ pub struct App {
     pub sessions: Vec<Session>,
     index: HashMap<String, usize>,
     pub groups: Vec<Group>,
-    /// The rows shown: folders and, unless folded, their sessions that pass the filters.
+    /// The rows shown: each folder's heading, then its sessions that pass the filters.
     pub rows: Vec<Row>,
-    folded: HashSet<String>,
+    /// The selected row, always a session's.
     pub selected: usize,
     pub offset: usize,
     /// Rows of the list that fit.
@@ -180,7 +181,6 @@ impl App {
             index: HashMap::new(),
             groups: Vec::new(),
             rows: Vec::new(),
-            folded: HashSet::new(),
             selected: 0,
             offset: 0,
             page: 20,
@@ -212,9 +212,7 @@ impl App {
         };
         app.load();
         // The newest session, ready for enter
-        if let Some(row) = app.rows.iter().position(|r| matches!(r, Row::Session(_))) {
-            app.select(row);
-        }
+        app.select(0);
         if clean {
             app.open_clean();
         }
@@ -339,12 +337,6 @@ impl App {
         self.recompute_matches();
     }
 
-    /// The rows again, keeping the selected one where it can.
-    fn rebuild_rows(&mut self) {
-        let keep = self.selected_key();
-        self.rebuild_rows_keeping(keep);
-    }
-
     fn rebuild_rows_keeping(&mut self, keep: Option<String>) {
         let mut rows = Vec::new();
         for (g, group) in self.groups.iter().enumerate() {
@@ -358,13 +350,12 @@ impl App {
                 continue;
             }
             rows.push(Row::Folder(g));
-            if !self.folded.contains(&group.folder) {
-                rows.extend(shown.into_iter().map(Row::Session));
-            }
+            rows.extend(shown.into_iter().map(Row::Session));
         }
         self.rows = rows;
         let found = keep.and_then(|k| self.rows.iter().position(|&r| self.row_key(r) == k));
-        self.selected = found.unwrap_or(self.selected.min(self.rows.len().saturating_sub(1)));
+        let row = found.unwrap_or(self.selected);
+        self.selected = self.session_row(row, true).unwrap_or(0);
         self.keep_visible();
     }
 
@@ -453,12 +444,7 @@ impl App {
         };
     }
 
-    pub fn is_folded(&self, g: usize) -> bool {
-        self.folded.contains(&self.groups[g].folder)
-    }
-
-    /// The selected row's place among the sessions shown (a folder counts as its first
-    /// session), and how many are shown.
+    /// The selected session's place among the sessions shown, and how many are shown.
     pub fn position(&self) -> (usize, usize) {
         let order = self.order();
         if order.is_empty() {
@@ -478,15 +464,10 @@ impl App {
         }
     }
 
-    /// The selected row's group.
+    /// The selected session's group.
     fn selected_group(&self) -> Option<usize> {
-        match self.selected_row()? {
-            Row::Folder(g) => Some(g),
-            Row::Session(i) => self
-                .groups
-                .iter()
-                .position(|g| g.folder == self.sessions[i].folder),
-        }
+        let folder = &self.selected_session()?.folder;
+        self.groups.iter().position(|g| &g.folder == folder)
     }
 
     /// The position of the selected session among the matches, if it is one.
@@ -497,10 +478,18 @@ impl App {
         self.matches.iter().position(|&m| m == i)
     }
 
-    /// Selects a row, scrolling the list to keep a small margin around it, as git-graph
-    /// does.
+    /// Selects the session on `row`, or the nearest one after it (before it at the end),
+    /// scrolling the list to keep a small margin around it, as git-graph does.
     fn select(&mut self, row: usize) {
-        let row = row.min(self.rows.len().saturating_sub(1));
+        self.select_toward(row, true);
+    }
+
+    /// Selects the session on `row`, or the nearest one in the direction given (else the
+    /// other way): folder headings are passed over.
+    fn select_toward(&mut self, row: usize, forward: bool) {
+        let Some(row) = self.session_row(row, forward) else {
+            return;
+        };
         self.selected = row;
         let page = self.page.max(1);
         let margin = 3.min(page / 4);
@@ -513,7 +502,7 @@ impl App {
     }
 
     /// Keeps the list's scroll within bounds, and the selected row above its bottom when
-    /// the list got shorter (a smaller terminal, a folded folder).
+    /// the list got shorter (a smaller terminal, a filter).
     pub fn keep_visible(&mut self) {
         let page = self.page.max(1);
         if self.selected >= self.offset + page {
@@ -522,8 +511,22 @@ impl App {
         self.offset = self.offset.min(self.rows.len().saturating_sub(page));
     }
 
+    /// The row of the session on `row` or nearest it in the direction given, else the
+    /// other way.
+    fn session_row(&self, row: usize, forward: bool) -> Option<usize> {
+        let row = row.min(self.rows.len().checked_sub(1)?);
+        let session = |r: &usize| matches!(self.rows[*r], Row::Session(_));
+        let after = || (row..self.rows.len()).find(session);
+        let before = || (0..=row).rev().find(session);
+        if forward {
+            after().or_else(before)
+        } else {
+            before().or_else(after)
+        }
+    }
+
     fn move_by(&mut self, delta: isize) {
-        self.select(self.selected.saturating_add_signed(delta));
+        self.select_toward(self.selected.saturating_add_signed(delta), delta >= 0);
     }
 
     fn scroll_preview(&mut self, delta: isize) {
@@ -532,10 +535,8 @@ impl App {
         p.scroll = p.scroll.saturating_add_signed(delta).min(max);
     }
 
-    /// Selects a session's row, unfolding its folder if needed.
+    /// Selects a session's row.
     fn select_session(&mut self, i: usize) {
-        self.folded.remove(&self.sessions[i].folder);
-        self.rebuild_rows();
         if let Some(row) = self.rows.iter().position(|&r| r == Row::Session(i)) {
             self.select(row);
         }
@@ -674,8 +675,9 @@ impl App {
             MouseEventKind::ScrollUp => self.move_by(-lines),
             MouseEventKind::Down(_) => match self.pane_layout(Pane::List) {
                 Some(list) if list.contains(x, y) => {
+                    // A folder's heading only labels its sessions
                     let row = list.row_offset + (y - list.area.y) as usize;
-                    if row < self.rows.len() {
+                    if let Some(Row::Session(_)) = self.rows.get(row) {
                         self.focus = Focus::List;
                         self.select(row);
                     }
@@ -803,7 +805,7 @@ impl App {
                 self.editor.clear();
                 return self.mode = Mode::Filter;
             }
-            KeyCode::Enter => return self.enter(),
+            KeyCode::Enter => return self.resume(false),
             KeyCode::Char('f') if !ctrl => return self.resume(true),
             KeyCode::Char('c') => return self.open_new(),
             KeyCode::Char('t') => return self.open_title(),
@@ -850,28 +852,11 @@ impl App {
         }
     }
 
-    /// enter: a folder folds or unfolds; a session resumes (or, running, is switched to).
-    fn enter(&mut self) {
-        match self.selected_row() {
-            Some(Row::Folder(g)) => {
-                let folder = self.groups[g].folder.clone();
-                if !self.folded.remove(&folder) {
-                    self.folded.insert(folder);
-                }
-                self.rebuild_rows();
-            }
-            Some(Row::Session(_)) => self.resume(false),
-            None => {}
-        }
-    }
-
-    /// Resumes the selected session, or forks it, in its folder: `claude --resume` takes
-    /// this program's place. A running session is switched to instead, in tmux.
+    /// enter, f: resumes the selected session, or forks it, in its folder: `claude
+    /// --resume` takes this program's place. A running session is switched to instead,
+    /// in tmux.
     fn resume(&mut self, fork: bool) {
         let Some(Row::Session(i)) = self.selected_row() else {
-            if fork {
-                self.status = "Pick a session to fork".into();
-            }
             return;
         };
         let id = self.sessions[i].id.clone();
@@ -1021,17 +1006,11 @@ impl App {
         }
     }
 
-    /// D: asks whether to delete the selected session, or a folder's sessions shown.
+    /// D: asks whether to delete the selected session.
     fn ask_delete(&mut self) {
         let chosen: Vec<usize> = match self.selected_row() {
             Some(Row::Session(i)) => vec![i],
-            Some(Row::Folder(g)) => self.groups[g]
-                .sessions
-                .iter()
-                .copied()
-                .filter(|&i| self.passes(i))
-                .collect(),
-            None => return,
+            _ => return,
         };
         let (running, idle): (Vec<usize>, Vec<usize>) = chosen
             .into_iter()
@@ -1071,15 +1050,10 @@ impl App {
         };
     }
 
-    /// y: copies the selected session's id, or a folder's path.
+    /// y: copies the selected session's id.
     fn yank(&mut self) {
-        let text = match self.selected_row() {
-            Some(Row::Session(i)) => self.sessions[i].id.clone(),
-            Some(Row::Folder(g)) => match &self.groups[g].dir {
-                Some(dir) => dir.clone(),
-                None => return,
-            },
-            None => return,
+        let Some(text) = self.selected_session().map(|s| s.id.clone()) else {
+            return;
         };
         crate::terminal::copy(&mut std::io::stdout(), &text);
         self.status = format!("Copied {text}");
@@ -1232,21 +1206,12 @@ impl App {
         }
     }
 
-    /// Where the selected row is among the sessions in list order: a folder counts as
-    /// its first session.
+    /// Where the selected session is among the sessions in list order.
     fn order_position(&self, order: &[usize]) -> usize {
-        let first = match self.selected_row() {
-            Some(Row::Session(i)) => Some(i),
-            Some(Row::Folder(g)) => self.groups[g]
-                .sessions
-                .iter()
-                .copied()
-                .find(|&i| self.passes(i)),
-            None => None,
-        };
-        first
-            .and_then(|i| order.iter().position(|&o| o == i))
-            .unwrap_or(0)
+        match self.selected_row() {
+            Some(Row::Session(i)) => order.iter().position(|&o| o == i).unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// Back to the selection (and search) from before the search box opened.
@@ -1491,21 +1456,31 @@ pub mod tests {
     }
 
     #[test]
-    fn sessions_are_grouped_by_folder_newest_first_and_fold() {
+    fn sessions_are_grouped_by_folder_newest_first_and_headings_are_passed_over() {
         let (_fake, mut app) = fake("app-list");
         assert_eq!(
             rows(&app),
             ["[proj]", "Parser", "old work", "[b]", "write docs"]
         );
-        // It starts on the newest session; enter on a folder folds it, and unfolds it again
-        assert_eq!(app.selected_session().unwrap().id, C);
-        app.select(0);
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(rows(&app), ["[proj]", "[b]", "write docs"]);
+        // It starts on the newest session, and moving passes over the folders' headings
+        let titles = |app: &App| app.selected_session().unwrap().title().unwrap().to_string();
+        assert_eq!(app.selected, 1);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(titles(&app), "Parser");
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!((app.selected, titles(&app)), (4, "write docs".into()));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(titles(&app), "old work");
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(titles(&app), "write docs");
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.selected, 1);
+        // enter on a session resumes it, without claude only saying so
+        app.claude = None;
         press(&mut app, KeyCode::Enter);
         assert_eq!(rows(&app).len(), 5);
         // The preview reads the selected session's conversation
-        press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.selected, 1);
         settle(&mut app);
         let conv = app.preview.conversation.clone().unwrap();

@@ -18,14 +18,14 @@ keyboard, and clean up what moved and deleted folders left behind.
 ```
  claude-sessions  ~/.claude  6 sessions in 3 folders · 2 running                                            1/6
 ╭ Sessions ────────────────────────────────────────────╮╭ Session ─────────────────────────────────────────────╮
-│▾ ~/Projects/api                           3 sessions ││title    Rate limiter                                 █
+│~/Projects/api                             3 sessions ││title    Rate limiter                                 █
 │  ● Rate limiter · add a token b…      now   12.3 MiB ││prompt   add a token bucket rate limiter to the public█
 │    Flaky orders test · why does…   3h ago    4.2 MiB ││         endpoints                                    █
 │    bump axum to 0.9 and fix wha…   2d ago   20.0 MiB ││id       00000000-0000-0000-5111-111111111111         █
-│▾ ~/Projects/web                           2 sessions ││folder   ~/Projects/api                               █
+│~/Projects/web                             2 sessions ││folder   ~/Projects/api                               █
 │  ● Chart flicker · the dashboar…  10m ago    2.0 MiB ││branch   main                                         █
 │    設定ページの翻訳 · translate…   5d ago  879.2 KiB ││started  2026-12-01 17:00 (7d ago)                    █
-│▾ ~/notes                                   1 session ││updated  2026-12-08 17:28 (now)                       █
+│~/notes                                     1 session ││updated  2026-12-08 17:59 (now)                       █
 │    summarize this week's meetin…   9d ago  293.2 KiB ││size     12.3 MiB · 2 prompts                         █
 │                                                      ││running  busy · pid 1204577 · tmux main:@3.%7         ║
 │                                                      ││                                                      ║
@@ -54,9 +54,9 @@ busy.)*
   `enter` switches to its tmux pane.
 - **Titles** with `t`, written the way `/rename` writes them, so Claude Code
   shows them too.
-- **Delete for good** with `D`: a session, or all of a folder's, with
-  everything of theirs, their prompts in the prompt history included. It lists
-  what will go and asks first. See [Deleting](#deleting).
+- **Delete for good** with `D`: a session with everything of its, its prompts
+  in the prompt history included. It lists what will go and asks first. See
+  [Deleting](#deleting).
 - **Clean mode** (`C`, or `claude-sessions clean`): the entries Claude Code
   keeps for folders that are gone or have no sessions, and history folders no
   entry points to. See [Clean mode](#clean-mode).
@@ -125,14 +125,14 @@ inside it; the default folder's is `~/.claude.json`).
 ## Layout
 
 ```
-╭ Sessions ───────────────────────────╮╭ Session ──────────────────────────╮
-│ ▾ folder                 N sessions ││ title, first prompt, id, folder,  │
-│   ● title · first prompt  time size ││ branch, started, updated, size,   │
-│ ▸ folder (folded)        N sessions ││ running                           │
-│                                     ││                                   │
-│                                     ││ ❯ a prompt                        │
-│                                     ││   Claude's reply                  │
-╰─────────────────────────────────────╯╰───────────────────────────────────╯
+╭ Sessions ───────────────────────────╮╭ Session ────────────────────────────╮
+│ folder                   N sessions ││ title, first prompt, id, folder,    │
+│   ● title · first prompt  time size ││ branch, started, updated, size,     │
+│     title · first prompt  time size ││ running                             │
+│ folder                   N sessions ││                                     │
+│     title · first prompt  time size ││ ❯ a prompt                          │
+│                                     ││   Claude's reply                    │
+╰─────────────────────────────────────╯╰─────────────────────────────────────╯
  key hints / status
 ```
 
@@ -140,9 +140,8 @@ On terminals narrower than 100 columns the preview moves below the list. Both
 show a scrollbar on their right border when they don't fit, as in track,
 monitor and git-graph. The focused pane has a highlighted border; `←`/`→` move
 focus between the list and the preview, and `j`/`k` and paging move the
-selection in the list and scroll the preview. With a folder's heading
-selected, the preview shows the folder: where it is, where its history is
-kept, and how many sessions it has.
+selection in the list and scroll the preview. Folders' headings only label
+the list: the selection moves from session to session, passing over them.
 
 ## Keys
 
@@ -177,12 +176,11 @@ guideline below).
 | Key | Action |
 |---|---|
 | `enter` | Resume the session in its folder; a running one: switch to its tmux pane |
-| `enter` on a folder | Fold / unfold it |
 | `f` | Fork: resume the session as a new one (`--fork-session`) |
-| `c` | Start a new session in the folder, with a name if you give one |
+| `c` | Start a new session in the session's folder, with a name if you give one |
 | `t` | Give the session a title, like `/rename` |
-| `D` | Delete the session for good, with everything of its; on a folder, all its sessions shown (asks first) |
-| `y` | Copy the session's id (OSC 52); on a folder, its path |
+| `D` | Delete the session for good, with everything of its (asks first) |
+| `y` | Copy the session's id (OSC 52) |
 | `C` | Clean mode |
 
 **Clean mode**
@@ -210,7 +208,7 @@ guideline below).
 | Key | Action |
 |---|---|
 | wheel | Scroll the pane under it (`ctrl`: faster) |
-| click | Select a session or folder, or the pane |
+| click | Select a session, or the preview |
 | drag | Select text; copied on release (OSC 52) |
 | shift + drag | The terminal's own selection |
 
@@ -382,10 +380,9 @@ terminal.
 
 ## Deleting
 
-`D` deletes the selected session, or on a folder's heading all of its
-sessions that the filters show, for good: there is no trash to take them back
-from. It first lists them, with what goes and how big it is, and waits for
-`y`. Running sessions are left alone.
+`D` deletes the selected session for good: there is no trash to take it back
+from. It first lists what goes and how big it is, and waits for `y`. A running
+session can't be deleted (quit it first).
 
 | What | Where (in `~/.claude`) |
 |---|---|
