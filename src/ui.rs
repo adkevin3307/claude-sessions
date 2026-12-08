@@ -862,7 +862,10 @@ fn clean_summary(items: &[Item]) -> String {
         .filter(|i| i.kind != Kind::Unused)
         .map(|i| i.bytes)
         .sum();
-    let mut parts = vec![format!("{} from the settings", plural(entries, "entry"))];
+    let mut parts = Vec::new();
+    if entries > 0 {
+        parts.push(format!("{} from the settings", plural(entries, "entry")));
+    }
     if folders > 0 {
         parts.push(format!(
             "{} ({}, {})",
@@ -1308,6 +1311,35 @@ mod tests {
     use crate::app::tests::{fake, settle};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_clean_question_names_only_what_goes() {
+        let item = |kind, project: Option<&str>, history: bool, sessions: usize| Item {
+            kind,
+            project: project.map(str::to_string),
+            folder: String::new(),
+            history: history.then(|| "/h".into()),
+            sessions: vec![],
+            running: 0,
+            memory: 0,
+            bytes: 1024 * sessions as u64,
+            selected: true,
+        };
+        let orphan = item(Kind::Orphan, None, true, 1);
+        let gone = item(Kind::Gone, Some("/p"), false, 0);
+        assert_eq!(
+            clean_summary(std::slice::from_ref(&orphan)),
+            "1 history folder (0 sessions, 1.0 KiB)"
+        );
+        assert_eq!(
+            clean_summary(std::slice::from_ref(&gone)),
+            "1 entry from the settings"
+        );
+        assert_eq!(
+            clean_summary(&[gone, orphan]),
+            "1 entry from the settings and 1 history folder (0 sessions, 1.0 KiB)"
+        );
+    }
 
     #[test]
     fn wrap_breaks_at_spaces_and_keeps_wide_characters_whole() {
