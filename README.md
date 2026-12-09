@@ -64,7 +64,9 @@ busy.)*
 - **Every change it makes on disk** is listed in
   [What it changes on disk](#what-it-changes-on-disk-key-by-key).
 - **Search** (`/`) and **filters** (`&`) over titles, first prompts, folders,
-  branches and ids, the same as in track, monitor and git-graph.
+  branches and ids, the same as in track, monitor and git-graph. `/` in the
+  preview searches the session and its conversation, and in clean mode the
+  list.
 
 ## Install
 
@@ -169,12 +171,12 @@ guideline below).
 
 | Key | Action |
 |---|---|
-| `/` | Search (regex, smart case; titles, first prompts, folders, branches, ids) |
+| `/` | Search the focused pane (regex, smart case): the sessions by title, first prompt, folder, branch, id; or what the preview shows |
 | `n`/`N` | Next / previous match |
 | `&` | Add a filter: only the sessions that match (filters stack) |
 | `&` then `!pattern` | Add a filter: hide the sessions that match |
 | `&` then `enter` (empty) | Remove all filters |
-| `esc` | Hide search highlights, then back to the list, then remove the last filter |
+| `esc` | Hide the focused pane's search highlights, then back to the list, then remove the last filter |
 
 **Sessions**
 
@@ -195,8 +197,9 @@ guideline below).
 | `j`/`k`, `g`/`G` | Down / up, top / bottom |
 | `space` | Select / unselect |
 | `a` | Select all / none |
+| `/`, `n`/`N` | Search the list, next / previous match |
 | `enter`, then `y` | Remove what is selected |
-| `esc` | Back to the sessions |
+| `esc` | Hide the search highlights, then back to the sessions |
 
 **Input box** (the `/`, `&`, title and new-session boxes)
 
@@ -241,9 +244,9 @@ guideline, so the same keys do the same thing in all four:
 | `H`/`L` | Left / right half a page |
 | `home`/`end` | Line start / end (not top / bottom) |
 | `:` | Go to line number (track, monitor, and git-graph's whole files) |
-| `/`, `n`/`N` | Search (regex, smart case), next / previous match |
+| `/`, `n`/`N` | Search what the focused pane shows (regex, smart case), next / previous match |
 | `&` | Filter: show only what matches (lines; in git-graph the commits that change a matching file, in claude-sessions the sessions); `&` again narrows, `!pattern` hides |
-| `esc` | Hide search highlights, then go back, then remove the newest filter |
+| `esc` | Hide the focused pane's search highlights, then go back, then remove the newest filter |
 | `w` | Toggle wrap (track, monitor) |
 | `#` | Toggle line numbers (track, monitor, and git-graph's whole files) |
 | `d` | Show what changed: since the previous run (monitor), or what the commit changed (git-graph's whole files) |
@@ -260,8 +263,11 @@ HEAD.
 
 ### Shared search
 
-`/` opens the same small input box near the top of the screen in all four
-(in the style of snacks.nvim's input):
+`/` searches what the pane with focus shows, the pane `j`/`k` move: `track`'s
+log, `monitor`'s output, `git-graph`'s commits, commit details, file list,
+diff or whole file, and `claude-sessions`' sessions, preview or clean mode's
+list. Each pane keeps its own search. It opens the same small input box near
+the top of the screen in all four (in the style of snacks.nvim's input):
 
 ```
           ╭───────────────────── Search ─────────────────────╮
@@ -280,11 +286,11 @@ HEAD.
   `ctrl-u`/`ctrl-w` delete to the start / the previous word, `↑`/`↓` browse
   earlier searches, and `backspace` on an empty box closes it.
 - `n`/`N` move to the next / previous match. The current match's line is
-  highlighted (in `git-graph` it is the selected commit, in `claude-sessions`
-  the selected session), and the view only scrolls when the match is off
-  screen, keeping 3 lines of context. Scroll the current match out of view
-  and `n`/`N` start from the screen instead.
-- The main panel's title shows the search and the current match, e.g.
+  highlighted (in a list it is the selected item: `git-graph`'s commit or
+  file, `claude-sessions`' session or clean mode's item), and the view only
+  scrolls when the match is off screen, keeping 3 lines of context. Scroll
+  the current match out of view and `n`/`N` start from the screen instead.
+- The searched pane's title shows the search and the current match, e.g.
   `/error  3/12`.
 - Matches are highlighted in black on yellow. `esc` hides the highlights but
   keeps the search (the title then says `hidden`), like vim's `:noh`; `n`/`N`
@@ -522,7 +528,7 @@ their transcripts (the folders they started in), the names of the folders on
 the way from `/` to the folder a history folder's name stands for, `memory/`,
 sizes, registrations, and `history.jsonl` (to count prompts). `space` and `a`
 only select (`a` selects every item that isn't running, or none when they
-all are). `enter` asks, in one
+all are), and `/`, `n` and `N` search the list and only move the cursor. `enter` asks, in one
 line, what goes; nothing happens without `y`. Then, in this order:
 
 1. claude-sessions stops its own background reading, as `D` does.

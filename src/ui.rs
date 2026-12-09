@@ -14,7 +14,7 @@ use ratatui::widgets::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Focus, Mode, Row, plural, size_text, tilde};
+use crate::app::{App, Focus, Mode, Row, SearchIn, plural, size_text, tilde};
 use crate::clean::{Item, Kind};
 use crate::matcher::Matcher;
 use crate::selection::{self, Pane, PaneLayout};
@@ -226,7 +226,7 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     let row = app.selected_row();
     let block = panel("Session", focused);
     let inner = block.inner(area);
-    f.render_widget(block, area);
+    app.preview.width = inner.width;
     let width = inner.width as usize;
     let details = match row {
         Some(Row::Session(i)) => session_details(app, i, width),
@@ -262,10 +262,30 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
             None => details.get(r).cloned().unwrap_or_default(),
         })
         .collect();
-    f.render_widget(Paragraph::new(lines), inner);
     app.preview.scroll = scroll;
     app.preview.rows = total;
     app.preview.page = page;
+    // The search in the preview (/ while it has focus): its matches on screen, and the
+    // current one's row, painted first so the text goes on top
+    app.sync_pane_search(SearchIn::Preview);
+    let (search, current) = pane_marks(app, SearchIn::Preview);
+    let lines: Vec<Line> = match &search {
+        Some(m) => lines.into_iter().map(|l| highlight_line(l, m)).collect(),
+        None => lines,
+    };
+    let mut block = block;
+    if let Some(title) = pane_search_title(app, SearchIn::Preview) {
+        block = block.title(title);
+    }
+    f.render_widget(block, area);
+    if let Some(row) = current.filter(|&r| r >= scroll && r < scroll + page) {
+        let y = inner.y + (row - scroll) as u16;
+        f.buffer_mut().set_style(
+            Rect::new(inner.x, y, inner.width, 1),
+            Style::new().bg(SELECTED),
+        );
+    }
+    f.render_widget(Paragraph::new(lines), inner);
     draw_scroll(f, area, focused, scroll, page, total);
     app.panes.push(PaneLayout {
         pane: Pane::Preview,
@@ -276,7 +296,7 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 /// The details of a session, a label then a value on each row.
-fn session_details(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
+pub fn session_details(app: &App, i: usize, width: usize) -> Vec<Line<'static>> {
     let s = &app.sessions[i];
     let info = s.info.clone().unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
@@ -461,6 +481,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         Mode::Clean { .. } => footer_hints(
             &[
                 ("j/k", "down/up"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
                 ("space", "select"),
                 ("a", "all"),
                 ("enter", "remove"),
@@ -476,6 +498,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 (Focus::Preview, _) => &[
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
+                    ("/", "search"),
+                    ("n/N", "next/prev"),
                     ("←/→", "panes"),
                     ("esc", "back"),
                     ("?", "help"),
@@ -515,9 +539,10 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("Search & filter", ""),
         (
             "/",
-            "search (regex, smart case; titles, prompts, folders, ids)",
+            "search what the focused pane shows (regex, smart case)",
         ),
-        ("n/N", "next / previous match"),
+        ("", "sessions: their titles, prompts, folders and ids"),
+        ("n/N", "next / previous match in the pane with focus"),
         ("&", "filter: only the sessions that match"),
         ("& !pattern", "filter: hide the sessions that match"),
         ("& enter (empty)", "remove all filters"),
@@ -538,6 +563,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("C", "clean mode: what moved and deleted folders left"),
         ("Clean mode", ""),
         ("space / a", "select / select all"),
+        ("/, n/N", "search its list, next / previous match"),
         ("enter, then y", "remove what is selected"),
         ("Input box", ""),
         ("←/→ home/end ctrl-a/e", "move the cursor"),
@@ -681,6 +707,10 @@ fn footprint_parts(app: &App, footprint: &Footprint) -> Vec<(&'static str, u64)>
 }
 
 fn draw_clean(f: &mut Frame, app: &mut App) {
+    // The search in its list (/ in clean mode): its matches, and what its title shows
+    app.sync_pane_search(SearchIn::Clean);
+    let (search, _) = pane_marks(app, SearchIn::Clean);
+    let search_title = pane_search_title(app, SearchIn::Clean);
     let Mode::Clean {
         items,
         cursor,
@@ -722,6 +752,10 @@ fn draw_clean(f: &mut Frame, app: &mut App) {
             ("enter", "remove"),
             ("esc", "back"),
         ]));
+    let block = match search_title {
+        Some(title) => block.title(title),
+        None => block,
+    };
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [list, gap, notes] = Layout::vertical([
@@ -748,6 +782,10 @@ fn draw_clean(f: &mut Frame, app: &mut App) {
         .take(page)
         .map(|(n, item)| {
             let line = clean_line(item, width);
+            let line = match &search {
+                Some(m) => highlight_line(line, m),
+                None => line,
+            };
             if n == *cursor {
                 line.style(Style::new().bg(SELECTED))
             } else {
@@ -770,6 +808,9 @@ fn draw_clean(f: &mut Frame, app: &mut App) {
     let summary = clean_summary(items);
     app.clean_area = list;
     app.clean_offset = offset;
+    if app.clean_searching {
+        draw_search(f, app);
+    }
     if confirm {
         let lines = vec![Line::raw(format!(" {summary}"))];
         let area = centered(f.area(), summary.width() as u16 + 4, 3);
@@ -791,7 +832,7 @@ fn draw_clean(f: &mut Frame, app: &mut App) {
 }
 
 /// An item of clean mode: whether it is selected, what it is, where, and what it holds.
-fn clean_line(item: &Item, width: usize) -> Line<'static> {
+pub fn clean_line(item: &Item, width: usize) -> Line<'static> {
     let check = if item.running > 0 {
         "[-]"
     } else if item.selected {
@@ -891,7 +932,12 @@ fn clean_summary(items: &[Item]) -> String {
 
 /// The search box, the same as track's, monitor's and git-graph's.
 fn draw_search(f: &mut Frame, app: &App) {
-    let info = (!app.editor.text().is_empty()).then(|| match app.matches.len() {
+    // The matches in what it searches
+    let found = match app.search_in {
+        SearchIn::List => app.matches.len(),
+        pane => app.pane_search(pane).map_or(0, |s| s.rows.len()),
+    };
+    let info = (!app.editor.text().is_empty()).then(|| match found {
         0 => Span::styled("no match", Style::new().fg(RED)),
         1 => Span::styled("1 match", Style::new().fg(DIM)),
         n => Span::styled(format!("{n} matches"), Style::new().fg(DIM)),
@@ -989,6 +1035,90 @@ fn filter_title(app: &App) -> Vec<Span<'static>> {
             Style::new().fg(DIM),
         ),
     ]
+}
+
+/// Highlights every match of `matcher` in `line`, keeping its colors, like track's
+/// search highlights. Matching runs on the line's whole text, so a match may cross colors.
+fn highlight_line(line: Line<'static>, matcher: &Matcher) -> Line<'static> {
+    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let ranges = matcher.find_ranges(&plain);
+    if ranges.is_empty() {
+        return line;
+    }
+    let found = Style::new().fg(Color::Black).bg(Color::Yellow);
+    let mut spans = Vec::with_capacity(line.spans.len() + ranges.len() * 2);
+    let mut range = 0;
+    let mut span_start = 0;
+    for span in &line.spans {
+        let text = span.content.as_ref();
+        let span_end = span_start + text.len();
+        let mut pos = span_start;
+        while pos < span_end {
+            while range < ranges.len() && ranges[range].end <= pos {
+                range += 1;
+            }
+            let (end, lit) = match ranges.get(range) {
+                Some(r) if r.start <= pos => (r.end.min(span_end), true),
+                Some(r) => (r.start.min(span_end), false),
+                None => (span_end, false),
+            };
+            let style = if lit {
+                span.style.patch(found)
+            } else {
+                span.style
+            };
+            spans.push(Span::styled(
+                text[pos - span_start..end - span_start].to_string(),
+                style,
+            ));
+            pos = end;
+        }
+        span_start = span_end;
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// The search of the preview or of clean mode's list, for the right of its title: like
+/// the session list's (see [`search_title`]), while its search box isn't open.
+fn pane_search_title(app: &App, pane: SearchIn) -> Option<Line<'static>> {
+    let typing = match pane {
+        SearchIn::Clean => app.clean_searching,
+        _ => matches!(app.mode, Mode::Search) && app.search_in == pane,
+    };
+    if typing {
+        return None;
+    }
+    let search = app.pane_search(pane)?;
+    let count = match (app.pane_cursor(pane), search.rows.len()) {
+        _ if search.hidden => "hidden".to_string(),
+        (_, 0) => "no match".to_string(),
+        (Some(i), n) => format!("{}/{n}", i + 1),
+        (None, 1) => "1 match".to_string(),
+        (None, n) => format!("{n} matches"),
+    };
+    let style = if search.hidden { DIM } else { YELLOW };
+    Some(
+        Line::from(vec![
+            Span::styled(
+                format!(" /{}", search.matcher.label()),
+                Style::new().fg(style),
+            ),
+            Span::styled(format!("  {count} "), Style::new().fg(DIM)),
+        ])
+        .right_aligned(),
+    )
+}
+
+/// What the search in `pane` highlights (nothing once esc hid it), and the current
+/// match's row.
+fn pane_marks(app: &App, pane: SearchIn) -> (Option<Matcher>, Option<usize>) {
+    match app.pane_search(pane).filter(|s| !s.hidden) {
+        Some(s) => (
+            Some(s.matcher.clone()),
+            app.pane_cursor(pane).and_then(|i| s.rows.get(i).copied()),
+        ),
+        None => (None, None),
+    }
 }
 
 /// The search and the current match for the Sessions title; dimmed while the
@@ -1517,6 +1647,19 @@ mod tests {
                     a.on_key(key('x'));
                 }),
             ),
+            (
+                "a search in the preview",
+                Box::new(|a: &mut App| {
+                    a.on_key(ratatui::crossterm::event::KeyEvent::from(
+                        ratatui::crossterm::event::KeyCode::Right,
+                    ));
+                    a.on_key(key('/'));
+                    a.on_key(key('e'));
+                    a.on_key(ratatui::crossterm::event::KeyEvent::from(
+                        ratatui::crossterm::event::KeyCode::Enter,
+                    ));
+                }),
+            ),
             ("filter", Box::new(|a: &mut App| a.on_key(key('&')))),
             ("new folder", Box::new(|a: &mut App| a.on_key(key('c')))),
             (
@@ -1547,6 +1690,7 @@ mod tests {
                 }),
             ),
         ];
+        let searched = items.clone();
         screens.push((
             "clean",
             Box::new(move |a: &mut App| {
@@ -1557,9 +1701,23 @@ mod tests {
                 };
             }),
         ));
+        screens.push((
+            "clean mode's search",
+            Box::new(move |a: &mut App| {
+                a.mode = Mode::Clean {
+                    items: searched.clone(),
+                    cursor: 1,
+                    confirm: false,
+                };
+                a.on_key(key('/'));
+                a.on_key(key('g'));
+            }),
+        ));
         for (name, open) in &screens {
             for &(w, h) in &sizes {
                 app.mode = Mode::Normal;
+                app.clean_searching = false;
+                app.focus = Focus::List;
                 app.on_key(key('g'));
                 open(&mut app);
                 let rows = screen(&mut app, w, h);

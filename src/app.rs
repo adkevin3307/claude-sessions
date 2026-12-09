@@ -109,9 +109,11 @@ pub struct Preview {
     /// Conversations read lately: session id, its modification time, the conversation.
     kept: VecDeque<(String, i64, Arc<Conversation>)>,
     pub scroll: usize,
-    /// Rows the preview had, and how many showed, when it was last drawn.
+    /// Rows the preview had, how many showed, and how wide they were, when it was last
+    /// drawn.
     pub rows: usize,
     pub page: usize,
+    pub width: u16,
     /// The conversation's rows as last drawn: for a session id, a width, and whether it
     /// had been read.
     pub wrapped: Option<(String, u16, bool, Vec<Line<'static>>)>,
@@ -131,6 +133,61 @@ struct SearchOrigin {
     search: Option<Matcher>,
     matches: Vec<usize>,
     hidden: bool,
+    /// For the preview or clean mode's list: its search, and where it was (the preview's
+    /// scroll, or the item under the cursor).
+    pane_search: Option<PaneSearch>,
+    pane_at: usize,
+}
+
+/// What a search searches: the session list, the preview, or clean mode's items.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchIn {
+    List,
+    Preview,
+    Clean,
+}
+
+/// A search in the preview or in clean mode's list (`/` while it has focus): the
+/// pattern, the rows that match it, and the current one.
+#[derive(Clone)]
+pub struct PaneSearch {
+    pub matcher: Matcher,
+    /// The rows that match, in order.
+    pub rows: Vec<usize>,
+    /// The current match: an index in `rows`.
+    pub current: Option<usize>,
+    /// `esc` hid the highlights; `n`/`N` show them again.
+    pub hidden: bool,
+    /// What `rows` were found in: once it shows something else, they are found again.
+    key: String,
+    /// The preview's: the matches in its conversation (rows of it), found again only when
+    /// the conversation changes (not its details: a running session's change often), and
+    /// the row the conversation starts at.
+    conversation: Option<(String, Vec<usize>)>,
+    offset: usize,
+}
+
+/// Where `n`/`N` go in the preview or in clean mode's list.
+#[derive(Clone, Copy)]
+enum PaneJump {
+    /// The first match from where it was when the search box opened (a new search).
+    First,
+    Next,
+    Prev,
+}
+
+/// The rows of `text` that `matcher` matches.
+fn matching_rows(matcher: &Matcher, text: &[String]) -> Vec<usize> {
+    text.iter()
+        .enumerate()
+        .filter(|(_, t)| matcher.is_match(t))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The text of a line, without its styles.
+fn plain(line: &Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
 pub struct App {
@@ -160,6 +217,14 @@ pub struct App {
     pub matches: Vec<usize>,
     /// `esc` hid the highlights; `n`/`N` show them again.
     pub search_hidden: bool,
+    /// The searches in the preview and in clean mode's list (`/` searches the pane that
+    /// has focus; the list's is `search`).
+    pub preview_search: Option<PaneSearch>,
+    pub clean_search: Option<PaneSearch>,
+    /// What the search box searches: what had focus when it opened.
+    pub search_in: SearchIn,
+    /// Clean mode's search box is open (clean mode is a mode of its own).
+    pub clean_searching: bool,
     search_origin: Option<SearchOrigin>,
     search_history: Vec<String>,
     pub filters: Vec<Matcher>,
@@ -205,6 +270,10 @@ impl App {
             search: None,
             matches: Vec::new(),
             search_hidden: false,
+            preview_search: None,
+            clean_search: None,
+            search_in: SearchIn::List,
+            clean_searching: false,
             search_origin: None,
             search_history: Vec::new(),
             filters: Vec::new(),
@@ -849,8 +918,8 @@ impl App {
             KeyCode::Left => return self.focus = Focus::List,
             KeyCode::Right => return self.focus = Focus::Preview,
             KeyCode::Char('/') => return self.open_search(),
-            KeyCode::Char('n') => return self.next_match(true),
-            KeyCode::Char('N') => return self.next_match(false),
+            KeyCode::Char('n') => return self.search_next(true),
+            KeyCode::Char('N') => return self.search_next(false),
             KeyCode::Char('&') => {
                 self.editor.clear();
                 return self.mode = Mode::Filter;
@@ -892,7 +961,14 @@ impl App {
     /// esc: hides the search highlights, then goes back to the list, then removes the
     /// newest filter, like track, monitor and git-graph.
     fn back(&mut self) {
-        if self.search.is_some() && !self.search_hidden {
+        // The search highlights of the pane that has focus first
+        if self.focus == Focus::Preview
+            && self
+                .pane_search(SearchIn::Preview)
+                .is_some_and(|s| !s.hidden)
+        {
+            self.hide_pane_search(SearchIn::Preview);
+        } else if self.focus == Focus::List && self.search.is_some() && !self.search_hidden {
             self.search_hidden = true;
         } else if self.focus == Focus::Preview {
             self.focus = Focus::List;
@@ -1233,6 +1309,8 @@ impl App {
             Ok(items) if items.is_empty() => self.status = "Nothing to clean".into(),
             Ok(items) => {
                 self.clean_offset = 0;
+                // A search from an earlier time in clean mode was in other items
+                self.clean_search = None;
                 self.mode = Mode::Clean {
                     items,
                     cursor: 0,
@@ -1244,6 +1322,22 @@ impl App {
     }
 
     fn key_clean(&mut self, key: KeyEvent) {
+        if self.clean_searching {
+            return self.key_clean_search(key);
+        }
+        // Searching its list, as / does elsewhere; esc hides the highlights first
+        if !matches!(self.mode, Mode::Clean { confirm: true, .. }) {
+            self.status.clear();
+            match key.code {
+                KeyCode::Char('/') => return self.open_clean_search(),
+                KeyCode::Char('n') => return self.pane_jump(SearchIn::Clean, PaneJump::Next),
+                KeyCode::Char('N') => return self.pane_jump(SearchIn::Clean, PaneJump::Prev),
+                KeyCode::Esc if self.pane_search(SearchIn::Clean).is_some_and(|s| !s.hidden) => {
+                    return self.hide_pane_search(SearchIn::Clean);
+                }
+                _ => {}
+            }
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Mode::Clean {
             items,
@@ -1310,6 +1404,10 @@ impl App {
     }
 
     fn open_search(&mut self) {
+        self.search_in = match self.focus {
+            Focus::List => SearchIn::List,
+            Focus::Preview => SearchIn::Preview,
+        };
         self.search_origin = Some(SearchOrigin {
             selected: self.selected,
             offset: self.offset,
@@ -1317,6 +1415,8 @@ impl App {
             search: self.search.clone(),
             matches: self.matches.clone(),
             hidden: self.search_hidden,
+            pane_search: self.preview_search.clone(),
+            pane_at: self.preview.scroll,
         });
         self.editor.clear();
         self.mode = Mode::Search;
@@ -1334,6 +1434,9 @@ impl App {
                 let text = self.editor.text().to_string();
                 push_history(&mut self.search_history, text.trim());
                 self.mode = Mode::Normal;
+                if self.search_in != SearchIn::List {
+                    return self.submit_pane_search(&text);
+                }
                 if text.trim().is_empty() {
                     // An empty search clears it
                     self.restore_origin();
@@ -1360,6 +1463,9 @@ impl App {
     /// Search while typing: highlight the matches and select the first one at or after
     /// the row selected when the search started (wrapping around).
     fn preview_search(&mut self) {
+        if self.search_in != SearchIn::List {
+            return self.preview_pane_search();
+        }
         self.restore_origin();
         self.search = Matcher::new(self.editor.text(), false);
         self.search_hidden = false;
@@ -1396,6 +1502,11 @@ impl App {
     }
 
     fn cancel_search(&mut self) {
+        if self.search_in != SearchIn::List {
+            self.cancel_pane_search();
+            self.mode = Mode::Normal;
+            return;
+        }
         self.restore_origin();
         if let Some(o) = self.search_origin.take() {
             self.search = o.search;
@@ -1438,6 +1549,393 @@ impl App {
         self.focus = Focus::List;
         self.search_hidden = false;
         self.select_session(target);
+    }
+
+    /// `n`/`N`: the next or previous match in the pane that has focus.
+    fn search_next(&mut self, forward: bool) {
+        let jump = if forward {
+            PaneJump::Next
+        } else {
+            PaneJump::Prev
+        };
+        match self.focus {
+            Focus::List => self.next_match(forward),
+            Focus::Preview => self.pane_jump(SearchIn::Preview, jump),
+        }
+    }
+
+    /// The search in the preview or in clean mode's list.
+    pub fn pane_search(&self, pane: SearchIn) -> Option<&PaneSearch> {
+        match pane {
+            SearchIn::Preview => self.preview_search.as_ref(),
+            SearchIn::Clean => self.clean_search.as_ref(),
+            SearchIn::List => None,
+        }
+    }
+
+    fn pane_search_mut(&mut self, pane: SearchIn) -> Option<&mut Option<PaneSearch>> {
+        match pane {
+            SearchIn::Preview => Some(&mut self.preview_search),
+            SearchIn::Clean => Some(&mut self.clean_search),
+            SearchIn::List => None,
+        }
+    }
+
+    /// What the preview shows, a row each: the selected session's details, then a blank
+    /// row and its conversation, wrapped as last drawn.
+    pub fn preview_text(&self) -> Vec<String> {
+        let Some(Row::Session(i)) = self.selected_row() else {
+            return Vec::new();
+        };
+        let width = self.preview.width as usize;
+        let mut rows: Vec<String> = crate::ui::session_details(self, i, width)
+            .iter()
+            .map(plain)
+            .collect();
+        if let Some((id, _, _, conversation)) = &self.preview.wrapped
+            && *id == self.sessions[i].id
+            && !conversation.is_empty()
+        {
+            rows.push(String::new());
+            rows.extend(conversation.iter().map(plain));
+        }
+        rows
+    }
+
+    /// What `pane` shows, a row each: the preview, or clean mode's items as last drawn.
+    pub fn pane_text(&self, pane: SearchIn) -> Vec<String> {
+        match (pane, &self.mode) {
+            (SearchIn::Preview, _) => self.preview_text(),
+            (SearchIn::Clean, Mode::Clean { items, .. }) => {
+                let width = self.clean_area.width as usize;
+                items
+                    .iter()
+                    .map(|item| plain(&crate::ui::clean_line(item, width)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What `pane` shows, cheap to tell apart: while it is the same, so are the rows.
+    fn pane_key(&self, pane: SearchIn) -> String {
+        match (pane, &self.preview.wrapped) {
+            // A conversation doesn't change once read: which one, how wide, how long, and
+            // the details above it
+            (SearchIn::Preview, Some((id, width, loaded, rows))) => {
+                let details = match self.selected_row() {
+                    Some(Row::Session(i)) => {
+                        crate::ui::session_details(self, i, self.preview.width as usize)
+                            .iter()
+                            .map(plain)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                    _ => String::new(),
+                };
+                format!("{id}\n{width}\n{loaded}\n{}\n{details}", rows.len())
+            }
+            _ => self.pane_text(pane).join("\n"),
+        }
+    }
+
+    /// Finds the matches in `pane` again once it shows something else than they were
+    /// found in (another session, its conversation read, another width).
+    pub fn sync_pane_search(&mut self, pane: SearchIn) {
+        if pane == SearchIn::Preview {
+            return self.sync_preview_search();
+        }
+        if self.pane_search(pane).is_none() {
+            return;
+        }
+        let key = self.pane_key(pane);
+        if self.pane_search(pane).is_some_and(|s| s.key == key) {
+            return;
+        }
+        let text = self.pane_text(pane);
+        if let Some(Some(s)) = self.pane_search_mut(pane) {
+            s.rows = matching_rows(&s.matcher, &text);
+            s.current = None;
+            s.key = key;
+        }
+    }
+
+    /// The preview's matches, again where it shows something else: its details each time
+    /// (a few rows), its conversation once it changes. The current match stays where it
+    /// was, in the details or in the conversation, while it still matches.
+    fn sync_preview_search(&mut self) {
+        let Some(s) = &self.preview_search else {
+            return;
+        };
+        let (details, conversation) = match self.selected_row() {
+            Some(Row::Session(i)) => {
+                let width = self.preview.width as usize;
+                let details: Vec<String> = crate::ui::session_details(self, i, width)
+                    .iter()
+                    .map(plain)
+                    .collect();
+                let conversation = self
+                    .preview
+                    .wrapped
+                    .as_ref()
+                    .filter(|(id, _, _, rows)| *id == self.sessions[i].id && !rows.is_empty());
+                (details, conversation)
+            }
+            _ => (Vec::new(), None),
+        };
+        let key = conversation.map_or(String::new(), |(id, width, loaded, rows)| {
+            format!("{id}\n{width}\n{loaded}\n{}", rows.len())
+        });
+        let found = match (&s.conversation, conversation) {
+            (Some((k, found)), _) if *k == key => found.clone(),
+            (_, Some((.., rows))) => {
+                let text: Vec<String> = rows.iter().map(plain).collect();
+                matching_rows(&s.matcher, &text)
+            }
+            _ => Vec::new(),
+        };
+        let offset = if conversation.is_some() {
+            details.len() + 1
+        } else {
+            details.len()
+        };
+        let mut rows = matching_rows(&s.matcher, &details);
+        rows.extend(found.iter().map(|r| r + offset));
+        // The current match, as a row of the details or of the conversation
+        let current = s.current.and_then(|i| s.rows.get(i)).map(|&row| {
+            if row >= s.offset && s.conversation.is_some() {
+                row - s.offset + offset
+            } else {
+                row
+            }
+        });
+        let current = current.and_then(|row| rows.binary_search(&row).ok());
+        let s = self.preview_search.as_mut().unwrap();
+        s.rows = rows;
+        s.current = current;
+        s.conversation = Some((key, found));
+        s.offset = offset;
+    }
+
+    /// Where `pane` is: the preview's scroll, or the clean item under the cursor.
+    fn pane_at(&self, pane: SearchIn) -> usize {
+        match (pane, &self.mode) {
+            (SearchIn::Preview, _) => self.preview.scroll,
+            (SearchIn::Clean, Mode::Clean { cursor, .. }) => *cursor,
+            _ => 0,
+        }
+    }
+
+    fn set_pane_at(&mut self, pane: SearchIn, at: usize) {
+        match (pane, &mut self.mode) {
+            (SearchIn::Preview, _) => self.preview.scroll = at,
+            (SearchIn::Clean, Mode::Clean { cursor, .. }) => *cursor = at,
+            _ => {}
+        }
+    }
+
+    /// The current match of the search in `pane`: in the preview while it is on screen
+    /// (`n`/`N` go on from it; scrolled away, they start from the screen instead), in
+    /// clean mode's list the item under the cursor, when that matches.
+    pub fn pane_cursor(&self, pane: SearchIn) -> Option<usize> {
+        let s = self.pane_search(pane)?;
+        match pane {
+            SearchIn::Clean => s.rows.binary_search(&self.pane_at(pane)).ok(),
+            SearchIn::Preview => {
+                let i = s.current?;
+                let row = *s.rows.get(i)?;
+                let (top, page) = (self.preview.scroll, self.preview.page.max(1));
+                (row >= top && row < top + page).then_some(i)
+            }
+            SearchIn::List => None,
+        }
+    }
+
+    /// Moves to a match of the search in `pane` and shows it: the first one from where it
+    /// was when the search box opened, or the next / previous one.
+    fn pane_jump(&mut self, pane: SearchIn, jump: PaneJump) {
+        self.sync_pane_search(pane);
+        let Some(s) = self.pane_search(pane) else {
+            self.status = "No active search (press / to search)".into();
+            return;
+        };
+        if s.rows.is_empty() {
+            if !matches!(jump, PaneJump::First) {
+                self.status = format!("Pattern not found: {}", s.matcher.label());
+            }
+            return;
+        }
+        let rows = s.rows.clone();
+        let n = rows.len();
+        let at = self.pane_at(pane);
+        // Rows on screen: where n / N start when the current match isn't
+        let (top, bottom) = match pane {
+            SearchIn::Clean => (at, at + 1),
+            _ => (at, at + self.preview.page.max(1)),
+        };
+        let cursor = self.pane_cursor(pane);
+        let target = match jump {
+            PaneJump::First => {
+                let from = self.search_origin.as_ref().map_or(top, |o| o.pane_at);
+                rows.iter().position(|&r| r >= from).unwrap_or(0)
+            }
+            PaneJump::Next => {
+                let next = match (pane, cursor) {
+                    (SearchIn::Clean, _) => rows.iter().position(|&r| r > at),
+                    (_, Some(i)) => Some(i + 1).filter(|&i| i < n),
+                    (_, None) => rows.iter().position(|&r| r >= top),
+                };
+                next.unwrap_or_else(|| {
+                    self.status = "Search hit BOTTOM, continuing at TOP".into();
+                    0
+                })
+            }
+            PaneJump::Prev => {
+                let prev = match (pane, cursor) {
+                    (SearchIn::Clean, _) => rows.iter().rposition(|&r| r < at),
+                    (_, Some(i)) => i.checked_sub(1),
+                    (_, None) => rows.iter().rposition(|&r| r < bottom),
+                };
+                prev.unwrap_or_else(|| {
+                    self.status = "Search hit TOP, continuing at BOTTOM".into();
+                    n - 1
+                })
+            }
+        };
+        if let Some(Some(s)) = self.pane_search_mut(pane) {
+            s.current = Some(target);
+            s.hidden = false;
+        }
+        self.reveal_pane_row(pane, rows[target]);
+    }
+
+    /// Scrolls the preview only as far as needed to show `row` with a few rows around it,
+    /// as track shows its search matches; in clean mode's list, moves the cursor to it.
+    fn reveal_pane_row(&mut self, pane: SearchIn, row: usize) {
+        if pane != SearchIn::Preview {
+            return self.set_pane_at(pane, row);
+        }
+        let (top, page) = (self.preview.scroll, self.preview.page.max(1));
+        let margin = 3.min(page / 4);
+        if row >= top + margin && row + 1 + margin <= top + page {
+            return;
+        }
+        let at = if row < top + margin {
+            row.saturating_sub(margin)
+        } else {
+            (row + 1 + margin).saturating_sub(page)
+        };
+        let max = self.preview.rows.saturating_sub(page);
+        self.preview.scroll = at.min(max);
+    }
+
+    /// `esc`: hides the highlights of the search in `pane` (`n`/`N` show them again).
+    fn hide_pane_search(&mut self, pane: SearchIn) {
+        if let Some(Some(s)) = self.pane_search_mut(pane) {
+            s.hidden = true;
+        }
+    }
+
+    /// Search while typing in the preview or clean mode's list: highlight the matches and
+    /// show the first one from where it was when the search box opened.
+    fn preview_pane_search(&mut self) {
+        let pane = self.search_in;
+        if let Some(at) = self.search_origin.as_ref().map(|o| o.pane_at) {
+            self.set_pane_at(pane, at);
+        }
+        let search = Matcher::new(self.editor.text(), false).map(|matcher| PaneSearch {
+            matcher,
+            rows: Vec::new(),
+            current: None,
+            hidden: false,
+            key: String::new(),
+            conversation: None,
+            offset: 0,
+        });
+        if let Some(slot) = self.pane_search_mut(pane) {
+            *slot = search;
+        }
+        self.sync_pane_search(pane);
+        self.pane_jump(pane, PaneJump::First);
+    }
+
+    /// Back to the pane and its search as they were before the search box opened.
+    fn cancel_pane_search(&mut self) {
+        let pane = self.search_in;
+        if let Some(o) = self.search_origin.take() {
+            self.set_pane_at(pane, o.pane_at);
+            if let Some(slot) = self.pane_search_mut(pane) {
+                *slot = o.pane_search;
+            }
+        }
+    }
+
+    /// `enter` in the search box of the preview or clean mode's list: keep the search,
+    /// or clear it when empty.
+    fn submit_pane_search(&mut self, text: &str) {
+        let pane = self.search_in;
+        if text.trim().is_empty() {
+            if let Some(at) = self.search_origin.as_ref().map(|o| o.pane_at) {
+                self.set_pane_at(pane, at);
+            }
+            if let Some(slot) = self.pane_search_mut(pane) {
+                *slot = None;
+            }
+        } else if let Some(s) = self.pane_search(pane).filter(|s| s.rows.is_empty()) {
+            self.status = format!("Pattern not found: {}", s.matcher.label());
+        }
+        self.search_origin = None;
+    }
+
+    /// `/` in clean mode: its search box, over its list.
+    fn open_clean_search(&mut self) {
+        self.search_in = SearchIn::Clean;
+        self.search_origin = Some(SearchOrigin {
+            selected: self.selected,
+            offset: self.offset,
+            focus: self.focus,
+            search: self.search.clone(),
+            matches: self.matches.clone(),
+            hidden: self.search_hidden,
+            pane_search: self.clean_search.clone(),
+            pane_at: self.pane_at(SearchIn::Clean),
+        });
+        self.editor.clear();
+        self.clean_searching = true;
+    }
+
+    /// Keys while clean mode's search box is open: edited like the other one.
+    fn key_clean_search(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let before = self.editor.text().to_string();
+        match key.code {
+            KeyCode::Esc => {
+                self.clean_searching = false;
+                return self.cancel_pane_search();
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.clean_searching = false;
+                return self.cancel_pane_search();
+            }
+            KeyCode::Backspace if self.editor.text().is_empty() => {
+                self.clean_searching = false;
+                return self.cancel_pane_search();
+            }
+            KeyCode::Enter => {
+                let text = self.editor.text().to_string();
+                push_history(&mut self.search_history, text.trim());
+                self.clean_searching = false;
+                return self.submit_pane_search(&text);
+            }
+            KeyCode::Up => self.editor.history_prev(&self.search_history),
+            KeyCode::Down => self.editor.history_next(&self.search_history),
+            _ => {
+                edit_input(&mut self.editor, key);
+            }
+        }
+        if self.editor.text() != before {
+            self.preview_pane_search();
+        }
     }
 
     /// Keys in the filter box: edited like the search box, enter adds the filter, and an
@@ -1941,5 +2439,173 @@ pub mod tests {
         assert_eq!(text, r#"{"projects":{}}"#);
         // The sessions stay: their folders weren't selected
         assert_eq!(app.sessions.len(), 3);
+    }
+
+    /// Draws a frame (so the panes have sizes) and returns the screen's rows.
+    fn draw(
+        app: &mut App,
+        term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    ) -> Vec<String> {
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn slash_in_the_preview_searches_what_it_shows() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fake, mut app) = fake("app-search-preview");
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        settle(&mut app);
+        draw(&mut app, &mut term);
+        assert_eq!(app.selected_session().unwrap().id, C);
+        // The preview's conversation, not the session list
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "fixed");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.search.is_none());
+        assert_eq!(app.selected_session().unwrap().id, C);
+        let s = app.preview_search.as_ref().unwrap();
+        assert_eq!(s.rows.len(), 1);
+        assert!(app.preview_text()[s.rows[0]].contains("fixed"));
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            screen.iter().any(|r| r.contains("/fixed  1/1")),
+            "{screen:?}"
+        );
+        // The details are searched too (smart case: only the title matches)
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "Parser");
+        press(&mut app, KeyCode::Enter);
+        let s = app.preview_search.as_ref().unwrap();
+        assert_eq!(s.rows.len(), 1);
+        assert!(app.preview_text()[s.rows[0]].starts_with("title"));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.status, "Search hit BOTTOM, continuing at TOP");
+        // esc hides the highlights, then goes back to the list
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::Preview && app.preview_search.as_ref().unwrap().hidden);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::List);
+        // Another session: the search is found again in what the preview shows then
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('j'));
+        settle(&mut app);
+        let screen = draw(&mut app, &mut term);
+        assert_eq!(app.selected_session().unwrap().id, A);
+        assert!(
+            screen.iter().any(|r| r.contains("/Parser  hidden")),
+            "{screen:?}"
+        );
+        app.focus = Focus::Preview;
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.status, "Pattern not found: Parser");
+    }
+
+    #[test]
+    fn a_preview_search_keeps_its_match_while_the_session_runs() {
+        use crate::sessions::Live;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (_fake, mut app) = fake("app-search-running");
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        settle(&mut app);
+        draw(&mut app, &mut term);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "fixed");
+        press(&mut app, KeyCode::Enter);
+        let row = app.preview_search.as_ref().unwrap().rows[0];
+        assert_eq!(app.preview_search.as_ref().unwrap().current, Some(0));
+        // It starts running: a row more in its details, above the conversation
+        app.live.insert(
+            C.into(),
+            Live {
+                pid: 42,
+                status: Some("busy".into()),
+                tmux: None,
+                cwd: None,
+                elsewhere: false,
+            },
+        );
+        draw(&mut app, &mut term);
+        let s = app.preview_search.as_ref().unwrap();
+        assert_eq!((s.rows.clone(), s.current), (vec![row + 1], Some(0)));
+        assert!(app.preview_text()[row + 1].contains("fixed"));
+        // busy, then idle: the same match
+        app.live.get_mut(C).unwrap().status = Some("idle".into());
+        draw(&mut app, &mut term);
+        let s = app.preview_search.as_ref().unwrap();
+        assert_eq!((s.rows.clone(), s.current), (vec![row + 1], Some(0)));
+    }
+
+    #[test]
+    fn slash_in_clean_mode_searches_its_items() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (fake, mut app) = fake("app-search-clean");
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        std::fs::write(
+            &fake.paths.settings,
+            json!({"projects": {"/nowhere": {}, "/nowhere/else": {}}}).to_string(),
+        )
+        .unwrap();
+        press(&mut app, KeyCode::Char('C'));
+        draw(&mut app, &mut term);
+        let cursor = |app: &App| match &app.mode {
+            Mode::Clean { cursor, .. } => *cursor,
+            _ => panic!("not in clean mode"),
+        };
+        assert_eq!(cursor(&app), 0);
+        // Clean mode's keys typed into its search box are only text: nothing is selected,
+        // removed or asked
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "y a");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status, "Pattern not found: y a");
+        let Mode::Clean { items, confirm, .. } = &app.mode else {
+            panic!("not in clean mode")
+        };
+        assert!(!confirm && items.iter().all(|i| i.selected));
+        let before = std::fs::read_to_string(&fake.paths.settings).unwrap();
+        assert!(before.contains("/nowhere/else"));
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Backspace);
+        assert!(!app.clean_searching);
+        // The box opens over clean mode; typing moves to the matching item
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.clean_searching);
+        type_text(&mut app, "else");
+        assert_eq!(cursor(&app), 1);
+        // esc in the box puts the cursor back, and clean mode stays
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.clean_searching && cursor(&app) == 0);
+        assert!(matches!(app.mode, Mode::Clean { .. }));
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "nowhere");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.clean_search.as_ref().unwrap().rows, [0, 1]);
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            screen.iter().any(|r| r.contains("/nowhere  1/2")),
+            "{screen:?}"
+        );
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(cursor(&app), 1);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.status, "Search hit BOTTOM, continuing at TOP");
+        assert_eq!(cursor(&app), 0);
+        // esc hides the highlights, then leaves clean mode, nothing removed
+        press(&mut app, KeyCode::Esc);
+        assert!(app.clean_search.as_ref().unwrap().hidden);
+        assert!(matches!(app.mode, Mode::Clean { .. }));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+        let text = std::fs::read_to_string(&fake.paths.settings).unwrap();
+        assert!(text.contains("/nowhere/else"));
     }
 }
