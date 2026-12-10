@@ -895,7 +895,8 @@ impl App {
                 else {
                     unreachable!()
                 };
-                if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                // Plain y only: ctrl-y or alt-y cancels, as any other key does
+                if matches!(key.code, KeyCode::Char('y' | 'Y')) && !chord(&key) {
                     self.delete(&sessions);
                 } else {
                     self.status = "Cancelled".into();
@@ -908,6 +909,11 @@ impl App {
     fn key_normal(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.status.clear();
+        // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u/f/b (paging)
+        let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u' | 'f' | 'b'));
+        if chord(&key) && !own {
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => return self.quit = true,
             KeyCode::Char('c') if ctrl => return self.quit = true,
@@ -1328,9 +1334,16 @@ impl App {
         if self.clean_searching {
             return self.key_clean_search(key);
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // Searching its list, as / does elsewhere; esc hides the highlights first
         if !matches!(self.mode, Mode::Clean { confirm: true, .. }) {
             self.status.clear();
+            // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u/f/b
+            // (paging): ctrl-a doesn't select everything
+            let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u' | 'f' | 'b'));
+            if chord(&key) && !own {
+                return;
+            }
             match key.code {
                 KeyCode::Char('?') => return self.help = Some(0),
                 KeyCode::Char('/') => return self.open_clean_search(),
@@ -1342,7 +1355,6 @@ impl App {
                 _ => {}
             }
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Mode::Clean {
             items,
             cursor,
@@ -1352,7 +1364,8 @@ impl App {
             return;
         };
         if *confirm {
-            if !matches!(key.code, KeyCode::Char('y' | 'Y')) {
+            // Plain y only: ctrl-y or alt-y cancels, as any other key does
+            if !matches!(key.code, KeyCode::Char('y' | 'Y')) || chord(&key) {
                 *confirm = false;
                 self.status = "Cancelled".into();
                 return;
@@ -2058,6 +2071,15 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Ctrl or alt with a character. Such a key does only its own binding, never the plain
+/// key's action, as in track: ctrl-q doesn't quit. (Ctrl and alt together are AltGr on
+/// some keyboards, which types ordinary characters.)
+fn chord(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+            != key.modifiers.contains(KeyModifiers::ALT)
+}
+
 fn inside(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
 }
@@ -2221,6 +2243,69 @@ pub mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.filters.len(), 1);
         assert_eq!(app.status, "Filter removed: a/proj");
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_a_letter_does_only_its_own_binding() {
+        let (fake, mut app) = fake("app-chords");
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        let key = |app: &mut App, c: char, m: KeyModifiers| {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), m))
+        };
+        let before = rows(&app);
+        // The list: not the plain key's action (ctrl-q doesn't quit, alt-t opens no title
+        // box, ctrl-D asks nothing, ...)
+        app.select(2);
+        for (c, m) in [
+            ('q', ctrl),
+            ('q', alt),
+            ('t', ctrl),
+            ('C', alt),
+            ('/', alt),
+            ('D', ctrl),
+            ('&', ctrl),
+        ] {
+            key(&mut app, c, m);
+            assert!(matches!(app.mode, Mode::Normal), "{c} {m:?}");
+        }
+        // ctrl-f pages rather than forking
+        key(&mut app, 'f', ctrl);
+        assert!(!app.quit && app.launch.is_none());
+        // Deleting: ctrl-y and alt-y cancel, as any other key does
+        app.select(2);
+        for m in [ctrl, alt] {
+            press(&mut app, KeyCode::Char('D'));
+            assert!(matches!(app.mode, Mode::Delete { .. }));
+            key(&mut app, 'y', m);
+            assert!(matches!(app.mode, Mode::Normal));
+            assert_eq!(app.status, "Cancelled");
+        }
+        settle(&mut app);
+        assert_eq!(rows(&app), before);
+        // Clean mode: ctrl-a selects neither all nor none, and ctrl-y or alt-y removes
+        // nothing
+        let projects = json!({"projects": {"/nowhere": {}}}).to_string();
+        std::fs::write(&fake.paths.settings, &projects).unwrap();
+        press(&mut app, KeyCode::Char('C'));
+        key(&mut app, 'a', ctrl);
+        key(&mut app, ' ', alt);
+        let Mode::Clean { items, .. } = &app.mode else {
+            panic!("not in clean mode")
+        };
+        assert!(items.iter().all(|i| i.selected));
+        for m in [ctrl, alt] {
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.mode, Mode::Clean { confirm: true, .. }));
+            key(&mut app, 'y', m);
+            assert!(matches!(app.mode, Mode::Clean { confirm: false, .. }));
+            assert_eq!(app.status, "Cancelled");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&fake.paths.settings).unwrap(),
+            projects
+        );
+        key(&mut app, 'c', ctrl);
+        assert!(app.quit && app.launch.is_none());
     }
 
     #[test]

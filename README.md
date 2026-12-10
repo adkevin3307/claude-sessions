@@ -498,8 +498,8 @@ A transcript deleted meanwhile gets nothing written beside it.
 
 **`D` (delete)**
 
-It asks first, listing what goes and its size; nothing happens without `y`.
-Then, in this order:
+It asks first, listing what goes and its size; nothing happens without a
+plain `y` (`ctrl-y` or `alt-y` cancels). Then, in this order:
 
 1. claude-sessions stops its own background reading, so that no transcript
    is open while it is deleted (on NFS a file deleted while open stays as a
@@ -533,7 +533,8 @@ sizes, registrations, and `history.jsonl` (to count prompts). `space` and `a`
 only select (`a` selects every item that isn't running, or none when they
 all are); `/`, `n` and `N` search the list and, like the paging keys, only
 move the cursor; and `?` only shows the help over it. `enter` asks, in one
-line, what goes; nothing happens without `y`. Then, in this order:
+line, what goes; nothing happens without a plain `y` (`ctrl-y` or `alt-y`
+cancels). Then, in this order:
 
 1. claude-sessions stops its own background reading, as `D` does.
 2. It checks every selected item again: no session in it runs (counting a
