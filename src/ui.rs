@@ -62,9 +62,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, app, footer);
     draw_selection(f.buffer_mut(), app);
 
-    if let Mode::Help { scroll } = app.mode {
-        draw_help(f, app, scroll);
-    }
     match &app.mode {
         Mode::Search => draw_search(f, app),
         Mode::Filter => draw_filter(f, app),
@@ -73,7 +70,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::NewName { dir } => draw_new_name(f, app, dir),
         Mode::Delete { .. } => draw_delete(f, app),
         Mode::Clean { .. } => draw_clean(f, app),
-        Mode::Normal | Mode::Help { .. } => {}
+        Mode::Normal => {}
+    }
+    // Over everything, clean mode included
+    if let Some(scroll) = app.help {
+        draw_help(f, app, scroll);
     }
 }
 
@@ -487,6 +488,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("a", "all"),
                 ("enter", "remove"),
                 ("esc", "back"),
+                ("?", "help"),
                 ("q", "quit"),
             ],
             area.width,
@@ -562,9 +564,12 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("y", "copy its id"),
         ("C", "clean mode: what moved and deleted folders left"),
         ("Clean mode", ""),
+        ("j/k, g/G", "down / up, top / bottom"),
+        ("ctrl-d/u, PgDn/PgUp", "half page / page down / up"),
         ("space / a", "select / select all"),
         ("/, n/N", "search its list, next / previous match"),
         ("enter, then y", "remove what is selected"),
+        ("esc", "hide the highlights, then back to the sessions"),
         ("Input box", ""),
         ("←/→ home/end ctrl-a/e", "move the cursor"),
         ("ctrl-u / ctrl-w", "delete to start / previous word"),

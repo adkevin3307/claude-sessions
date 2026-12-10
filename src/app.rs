@@ -61,10 +61,6 @@ pub enum Mode {
         cursor: usize,
         confirm: bool,
     },
-    /// Help overlay, scrolled down by `scroll` lines.
-    Help {
-        scroll: u16,
-    },
 }
 
 /// A row of the session list.
@@ -244,6 +240,9 @@ pub struct App {
     pub panes: Vec<PaneLayout>,
     pub selection: Option<Selection>,
     pub help_max: u16,
+    /// The help window, scrolled down by this many lines; over the sessions or clean mode,
+    /// which it leaves as they are.
+    pub help: Option<u16>,
     /// Where the clean list was drawn, and its first row shown.
     pub clean_area: Rect,
     pub clean_offset: usize,
@@ -289,6 +288,7 @@ impl App {
             panes: Vec::new(),
             selection: None,
             help_max: 0,
+            help: None,
             clean_area: Rect::default(),
             clean_offset: 0,
         };
@@ -725,15 +725,15 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, ev: MouseEvent) {
-        match &mut self.mode {
-            Mode::Help { scroll } => {
-                match ev.kind {
-                    MouseEventKind::ScrollDown => *scroll = (*scroll + 3).min(self.help_max),
-                    MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
-                    _ => {}
-                }
-                return;
+        if let Some(scroll) = &mut self.help {
+            match ev.kind {
+                MouseEventKind::ScrollDown => *scroll = (*scroll + 3).min(self.help_max),
+                MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
+                _ => {}
             }
+            return;
+        }
+        match &mut self.mode {
             Mode::Clean {
                 items,
                 cursor,
@@ -870,10 +870,9 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) {
         self.selection = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match &mut self.mode {
-            Mode::Normal => self.key_normal(key),
-            Mode::Help { scroll } => match key.code {
-                // Scroll when the help doesn't fit; any other key closes it
+        if let Some(scroll) = &mut self.help {
+            // Scroll when the help doesn't fit; any other key closes it, and only that
+            match key.code {
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(self.help_max),
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::PageDown => *scroll = (*scroll + 10).min(self.help_max),
@@ -881,8 +880,12 @@ impl App {
                 KeyCode::Char('g') => *scroll = 0,
                 KeyCode::Char('G') => *scroll = self.help_max,
                 KeyCode::Char('c') if ctrl => self.quit = true,
-                _ => self.mode = Mode::Normal,
-            },
+                _ => self.help = None,
+            }
+            return;
+        }
+        match &mut self.mode {
+            Mode::Normal => self.key_normal(key),
             Mode::Search => self.key_search(key),
             Mode::Filter => self.key_filter(key),
             Mode::Title | Mode::NewName { .. } => self.key_box(key),
@@ -908,7 +911,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => return self.quit = true,
             KeyCode::Char('c') if ctrl => return self.quit = true,
-            KeyCode::Char('?') => return self.mode = Mode::Help { scroll: 0 },
+            KeyCode::Char('?') => return self.help = Some(0),
             KeyCode::Char('r') => {
                 self.load();
                 self.redraw = true;
@@ -1329,6 +1332,7 @@ impl App {
         if !matches!(self.mode, Mode::Clean { confirm: true, .. }) {
             self.status.clear();
             match key.code {
+                KeyCode::Char('?') => return self.help = Some(0),
                 KeyCode::Char('/') => return self.open_clean_search(),
                 KeyCode::Char('n') => return self.pane_jump(SearchIn::Clean, PaneJump::Next),
                 KeyCode::Char('N') => return self.pane_jump(SearchIn::Clean, PaneJump::Prev),
@@ -1374,9 +1378,17 @@ impl App {
         }
         self.status.clear();
         let last = items.len().saturating_sub(1);
+        let page = (self.clean_area.height as usize).max(1);
+        let half = (page / 2).max(1);
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('d') if ctrl => *cursor = (*cursor + half).min(last),
+            KeyCode::Char('u') if ctrl => *cursor = cursor.saturating_sub(half),
+            KeyCode::Char('f') if ctrl => *cursor = (*cursor + page).min(last),
+            KeyCode::Char('b') if ctrl => *cursor = cursor.saturating_sub(page),
+            KeyCode::PageDown => *cursor = (*cursor + page).min(last),
+            KeyCode::PageUp => *cursor = cursor.saturating_sub(page),
             KeyCode::Esc => self.mode = Mode::Normal,
             KeyCode::Down | KeyCode::Char('j') => *cursor = (*cursor + 1).min(last),
             KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
@@ -2541,6 +2553,130 @@ pub mod tests {
         draw(&mut app, &mut term);
         let s = app.preview_search.as_ref().unwrap();
         assert_eq!((s.rows.clone(), s.current), (vec![row + 1], Some(0)));
+    }
+
+    #[test]
+    fn help_over_clean_mode_leaves_it_as_it_was() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (fake, mut app) = fake("app-clean-help");
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let projects =
+            json!({"projects": {"/nowhere": {}, "/nowhere/else": {}, "/nowhere/more": {}}});
+        std::fs::write(&fake.paths.settings, projects.to_string()).unwrap();
+        let settings = std::fs::read_to_string(&fake.paths.settings).unwrap();
+        press(&mut app, KeyCode::Char('C'));
+        draw(&mut app, &mut term);
+        // One item unselected, and a search
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "more");
+        press(&mut app, KeyCode::Enter);
+        let state = |app: &App| match &app.mode {
+            Mode::Clean {
+                items,
+                cursor,
+                confirm,
+            } => (
+                items.iter().map(|i| i.selected).collect::<Vec<_>>(),
+                *cursor,
+                *confirm,
+                app.clean_search
+                    .as_ref()
+                    .map(|s| (s.rows.clone(), s.hidden)),
+            ),
+            _ => panic!("not in clean mode"),
+        };
+        let before = state(&app);
+        assert_eq!(before.0, [false, true, true]);
+        assert!(before.3.is_some());
+        // ? shows the help over clean mode, and any other key only closes it
+        for key in [
+            KeyCode::Enter,
+            KeyCode::Char('y'),
+            KeyCode::Char(' '),
+            KeyCode::Char('a'),
+            KeyCode::Esc,
+        ] {
+            press(&mut app, KeyCode::Char('?'));
+            assert_eq!(app.help, Some(0));
+            let screen = draw(&mut app, &mut term);
+            assert!(screen.iter().any(|r| r.contains("Help")));
+            assert!(screen.iter().any(|r| r.contains(" Clean ")));
+            press(&mut app, key);
+            assert!(app.help.is_none());
+            assert_eq!(state(&app), before);
+        }
+        // Not while it asks to remove: ? cancels, as any other key does
+        press(&mut app, KeyCode::Enter);
+        assert!(state(&app).2);
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.help.is_none() && !state(&app).2);
+        assert_eq!(app.status, "Cancelled");
+        // Nor in its search box, where it is text
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.help.is_none() && app.clean_searching);
+        assert_eq!(app.editor.text(), "?");
+        press(&mut app, KeyCode::Esc);
+        // Nothing removed
+        assert_eq!(
+            std::fs::read_to_string(&fake.paths.settings).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn clean_mode_pages_like_the_lists() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (fake, mut app) = fake("app-clean-paging");
+        let projects: serde_json::Map<String, serde_json::Value> = (0..40)
+            .map(|i| (format!("/nowhere/{i:02}"), json!({})))
+            .collect();
+        let settings = json!({ "projects": projects }).to_string();
+        std::fs::write(&fake.paths.settings, &settings).unwrap();
+        press(&mut app, KeyCode::Char('C'));
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        draw(&mut app, &mut term);
+        // The list as drawn is the page
+        let page = app.clean_area.height as usize;
+        let cursor = |app: &App| match &app.mode {
+            Mode::Clean { cursor, .. } => *cursor,
+            _ => panic!("not in clean mode"),
+        };
+        let last = match &app.mode {
+            Mode::Clean { items, .. } => items.len() - 1,
+            _ => panic!("not in clean mode"),
+        };
+        assert!(page > 2 && 2 * page < last);
+        let ctrl = |app: &mut App, c: char| {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+        };
+        ctrl(&mut app, 'd');
+        assert_eq!(cursor(&app), page / 2);
+        ctrl(&mut app, 'u');
+        assert_eq!(cursor(&app), 0);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(cursor(&app), page);
+        ctrl(&mut app, 'f');
+        assert_eq!(cursor(&app), 2 * page);
+        press(&mut app, KeyCode::PageUp);
+        ctrl(&mut app, 'b');
+        assert_eq!(cursor(&app), 0);
+        // Not past the last item
+        press(&mut app, KeyCode::Char('G'));
+        ctrl(&mut app, 'f');
+        assert_eq!(cursor(&app), last);
+        // Only the cursor moved: all still selected, nothing asked or removed
+        let Mode::Clean { items, confirm, .. } = &app.mode else {
+            panic!("not in clean mode")
+        };
+        assert!(!confirm && items.iter().all(|i| i.selected));
+        assert_eq!(
+            std::fs::read_to_string(&fake.paths.settings).unwrap(),
+            settings
+        );
     }
 
     #[test]

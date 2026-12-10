@@ -195,11 +195,13 @@ guideline below).
 | Key | Action |
 |---|---|
 | `j`/`k`, `g`/`G` | Down / up, top / bottom |
+| `ctrl-d`/`ctrl-u`, `PgDn`/`PgUp`, `ctrl-f`/`ctrl-b` | Half page / page down / up |
 | `space` | Select / unselect |
 | `a` | Select all / none |
 | `/`, `n`/`N` | Search the list, next / previous match |
 | `enter`, then `y` | Remove what is selected |
 | `esc` | Hide the search highlights, then back to the sessions |
+| `?` | Help, over clean mode, which stays as it was |
 
 **Input box** (the `/`, `&`, title and new-session boxes)
 
@@ -529,7 +531,8 @@ their transcripts (the folders they started in), the names of the folders on
 the way from `/` to the folder a history folder's name stands for, `memory/`,
 sizes, registrations, and `history.jsonl` (to count prompts). `space` and `a`
 only select (`a` selects every item that isn't running, or none when they
-all are), and `/`, `n` and `N` search the list and only move the cursor. `enter` asks, in one
+all are); `/`, `n` and `N` search the list and, like the paging keys, only
+move the cursor; and `?` only shows the help over it. `enter` asks, in one
 line, what goes; nothing happens without `y`. Then, in this order:
 
 1. claude-sessions stops its own background reading, as `D` does.
