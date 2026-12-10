@@ -967,8 +967,8 @@ impl App {
         }
     }
 
-    /// esc: hides the search highlights, then goes back to the list, then removes the
-    /// newest filter, like track, monitor and git-graph.
+    /// esc: hides the search highlights, then in the list removes the newest filter, like
+    /// track, monitor and git-graph. It leaves the focus where it is, as git-graph does.
     fn back(&mut self) {
         // The search highlights of the pane that has focus first
         if self.focus == Focus::Preview
@@ -979,9 +979,9 @@ impl App {
             self.hide_pane_search(SearchIn::Preview);
         } else if self.focus == Focus::List && self.search.is_some() && !self.search_hidden {
             self.search_hidden = true;
-        } else if self.focus == Focus::Preview {
-            self.focus = Focus::List;
-        } else if let Some(f) = self.filters.pop() {
+        } else if self.focus == Focus::List
+            && let Some(f) = self.filters.pop()
+        {
             self.status = format!("Filter removed: {}", f.label());
             self.view_changed();
         }
@@ -2238,6 +2238,11 @@ pub mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(rows(&app), ["[proj]", "Parser"]);
         assert_eq!(app.shown(), 1);
+        // Not from the preview, where esc leaves the focus and the filters as they are
+        app.focus = Focus::Preview;
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::Preview && !app.search_hidden && app.filters.len() == 2);
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Esc);
         assert!(app.search_hidden && app.filters.len() == 2);
         press(&mut app, KeyCode::Esc);
@@ -2583,10 +2588,12 @@ pub mod tests {
         assert!(app.preview_text()[s.rows[0]].starts_with("title"));
         press(&mut app, KeyCode::Char('n'));
         assert_eq!(app.status, "Search hit BOTTOM, continuing at TOP");
-        // esc hides the highlights, then goes back to the list
+        // esc hides the highlights, and leaves the focus where it is: ← goes back to the list
         press(&mut app, KeyCode::Esc);
         assert!(app.focus == Focus::Preview && app.preview_search.as_ref().unwrap().hidden);
         press(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::Preview);
+        press(&mut app, KeyCode::Left);
         assert!(app.focus == Focus::List);
         // Another session: the search is found again in what the preview shows then
         press(&mut app, KeyCode::Char('n'));

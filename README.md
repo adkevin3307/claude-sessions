@@ -172,7 +172,7 @@ doesn't fit; any other key closes it).
 | `&` | Add a filter: only the sessions that match (filters stack) |
 | `&` then `!pattern` | Add a filter: hide the sessions that match |
 | `&` then `enter` (empty) | Remove all filters |
-| `esc` | Hide the focused pane's search highlights, then back to the list, then remove the last filter |
+| `esc` | Hide the focused pane's search highlights; then, in the list, remove the last filter |
 
 **Sessions**
 
@@ -270,8 +270,8 @@ snacks.nvim's input):
   title, first prompt, folder, branch or id matches.
 - Filters stack: each one narrows what the others leave. A pattern starting
   with `!` hides what matches instead (`\!` matches a literal `!`).
-- `enter` on an empty box removes all filters; `esc` removes the newest one,
-  after hiding the search highlights and going back to the list.
+- `enter` on an empty box removes all filters; `esc` in the list removes the
+  newest one, once its search highlights are hidden.
 - The session list's title lists the filters and what they leave, e.g.
   `filter: api  3 of 6 sessions`.
 - The search, `n`/`N` and copying with the mouse work on what the filters leave.
