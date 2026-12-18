@@ -1585,7 +1585,14 @@ mod tests {
         // the first prompt or the size (the preview has them)
         let list: Vec<String> = rows.iter().map(|r| r.chars().take(60).collect()).collect();
         let at = |text: &str| list.iter().position(|r| r.contains(text)).unwrap();
-        assert!(list[at("Parser")].trim_end().ends_with("56y │"), "{list:?}");
+        // Its age in years, however many: the scratch sessions are from 1970
+        let row = list[at("Parser")]
+            .trim_end()
+            .trim_end_matches('│')
+            .trim_end();
+        let age = row.rsplit(' ').next().unwrap();
+        let years = age.strip_suffix('y').map(str::parse::<u32>);
+        assert!(matches!(years, Some(Ok(56..))), "{list:?}");
         assert!(
             !list
                 .iter()
