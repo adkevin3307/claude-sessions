@@ -530,7 +530,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("Navigation", ""),
         ("j/k ↓/↑", "down / up"),
         ("ctrl-d/u", "half page down / up"),
-        ("PgDn/PgUp, ctrl-f/b", "page down / up"),
+        ("PgDn/PgUp", "page down / up"),
         ("g/G", "top / bottom"),
         ("← / →", "the sessions / the preview"),
         ("Search & filter", ""),

@@ -909,8 +909,8 @@ impl App {
     fn key_normal(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.status.clear();
-        // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u/f/b (paging)
-        let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u' | 'f' | 'b'));
+        // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u (half a page)
+        let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u'));
         if chord(&key) && !own {
             return;
         }
@@ -934,7 +934,7 @@ impl App {
                 return self.mode = Mode::Filter;
             }
             KeyCode::Enter => return self.resume(false),
-            KeyCode::Char('f') if !ctrl => return self.resume(true),
+            KeyCode::Char('f') => return self.resume(true),
             KeyCode::Char('c') => return self.open_new(),
             KeyCode::Char('t') => return self.open_title(),
             KeyCode::Char('D') => return self.ask_delete(),
@@ -953,8 +953,6 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => -1,
             KeyCode::Char('d') if ctrl => half,
             KeyCode::Char('u') if ctrl => -half,
-            KeyCode::Char('f') if ctrl => page,
-            KeyCode::Char('b') if ctrl => -page,
             KeyCode::PageDown => page,
             KeyCode::PageUp => -page,
             KeyCode::Char('g') => isize::MIN / 2,
@@ -1338,9 +1336,9 @@ impl App {
         // Searching its list, as / does elsewhere; esc hides the highlights first
         if !matches!(self.mode, Mode::Clean { confirm: true, .. }) {
             self.status.clear();
-            // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u/f/b
-            // (paging): ctrl-a doesn't select everything
-            let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u' | 'f' | 'b'));
+            // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u (half a
+            // page): ctrl-a doesn't select everything
+            let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u'));
             if chord(&key) && !own {
                 return;
             }
@@ -1398,8 +1396,6 @@ impl App {
             KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Char('d') if ctrl => *cursor = (*cursor + half).min(last),
             KeyCode::Char('u') if ctrl => *cursor = cursor.saturating_sub(half),
-            KeyCode::Char('f') if ctrl => *cursor = (*cursor + page).min(last),
-            KeyCode::Char('b') if ctrl => *cursor = cursor.saturating_sub(page),
             KeyCode::PageDown => *cursor = (*cursor + page).min(last),
             KeyCode::PageUp => *cursor = cursor.saturating_sub(page),
             KeyCode::Esc => self.mode = Mode::Normal,
@@ -2273,9 +2269,11 @@ pub mod tests {
             key(&mut app, c, m);
             assert!(matches!(app.mode, Mode::Normal), "{c} {m:?}");
         }
-        // ctrl-f pages rather than forking
+        // ctrl-f neither forks nor pages (PgDn does), and ctrl-b doesn't page up
+        let at = app.selected;
         key(&mut app, 'f', ctrl);
-        assert!(!app.quit && app.launch.is_none());
+        key(&mut app, 'b', ctrl);
+        assert!(!app.quit && app.launch.is_none() && app.selected == at);
         // Deleting: ctrl-y and alt-y cancel, as any other key does
         app.select(2);
         for m in [ctrl, alt] {
@@ -2751,10 +2749,14 @@ pub mod tests {
         assert_eq!(cursor(&app), 0);
         press(&mut app, KeyCode::PageDown);
         assert_eq!(cursor(&app), page);
+        // ctrl-f and ctrl-b don't page: PgDn and PgUp do
         ctrl(&mut app, 'f');
+        assert_eq!(cursor(&app), page);
+        press(&mut app, KeyCode::PageDown);
         assert_eq!(cursor(&app), 2 * page);
-        press(&mut app, KeyCode::PageUp);
         ctrl(&mut app, 'b');
+        press(&mut app, KeyCode::PageUp);
+        press(&mut app, KeyCode::PageUp);
         assert_eq!(cursor(&app), 0);
         // Not past the last item
         press(&mut app, KeyCode::Char('G'));

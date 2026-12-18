@@ -159,7 +159,7 @@ doesn't fit; any other key closes it).
 |---|---|
 | `j`/`k`, `↓`/`↑` | Down / up |
 | `ctrl-d`/`ctrl-u` | Half page down / up |
-| `PgDn`/`PgUp`, `ctrl-f`/`ctrl-b` | Page down / up |
+| `PgDn`/`PgUp` | Page down / up |
 | `g`/`G` | Top / bottom |
 | `←`/`→` | The list / the preview |
 
@@ -191,7 +191,7 @@ doesn't fit; any other key closes it).
 | Key | Action |
 |---|---|
 | `j`/`k`, `g`/`G` | Down / up, top / bottom |
-| `ctrl-d`/`ctrl-u`, `PgDn`/`PgUp`, `ctrl-f`/`ctrl-b` | Half page / page down / up |
+| `ctrl-d`/`ctrl-u`, `PgDn`/`PgUp` | Half page / page down / up |
 | `space` | Select / unselect |
 | `a` | Select all / none |
 | `/`, `n`/`N` | Search the list, next / previous match |
